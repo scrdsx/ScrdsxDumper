@@ -536,12 +536,18 @@ do
 		"DUPTABLE", "SETLIST", "FORNPREP", "FORNLOOP", "FORGLOOP", "FORGPREP_INEXT", "FASTCALL3", "FORGPREP_NEXT",
 		"NATIVECALL", "GETVARARGS", "DUPCLOSURE", "PREPVARARGS", "LOADKX", "JUMPX", "FASTCALL", "COVERAGE", "CAPTURE",
 		"SUBRK", "DIVRK", "FASTCALL1", "FASTCALL2", "FASTCALL2K", "FORGPREP", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN",
-		"JUMPXEQKS", "IDIV", "IDIVK" }
-	local MAXOP = 82
+		"JUMPXEQKS", "IDIV", "IDIVK",
+		-- v9+ userdata atoms, v10 classes, v11 CALLFB/CMPPROTO, v14 FASTPCALL, v100 (WIP) classes
+		"GETUDATAKS", "SETUDATAKS", "NAMECALLUDATA", "NEWCLASSMEMBER", "CALLFB", "CMPPROTO", "FASTPCALL", "NEWCLASS",
+		"CONSTRUCT", "FINCONSTRUCT", "GETPRIVATEFIELD", "SETPRIVATEFIELD" }
+	local MAXOP = 94
+	local MAX_VERSION = 14 -- luau-lang/luau Common/include/Luau/Bytecode.h LBC_VERSION_MAX (100 = WIP classes, also read)
 	local HAS_AUX = {}
 	for _, n in ipairs({ "GETGLOBAL", "SETGLOBAL", "GETIMPORT", "GETTABLEKS", "SETTABLEKS", "NAMECALL", "JUMPIFEQ", "JUMPIFLE",
 		"JUMPIFLT", "JUMPIFNOTEQ", "JUMPIFNOTLE", "JUMPIFNOTLT", "NEWTABLE", "SETLIST", "FORGLOOP", "LOADKX", "FASTCALL2",
-		"FASTCALL2K", "FASTCALL3", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS" }) do HAS_AUX[n] = true end
+		"FASTCALL2K", "FASTCALL3", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS", "GETUDATAKS", "SETUDATAKS",
+		"NAMECALLUDATA", "NEWCLASSMEMBER", "CALLFB", "CMPPROTO", "NEWCLASS", "CONSTRUCT", "GETPRIVATEFIELD",
+		"SETPRIVATEFIELD" }) do HAS_AUX[n] = true end
 	local ARITH = { ADD = "+", SUB = "-", MUL = "*", DIV = "/", MOD = "%", POW = "^", IDIV = "//" }
 	local ARITHK = { ADDK = "+", SUBK = "-", MULK = "*", DIVK = "/", MODK = "%", POWK = "^", IDIVK = "//" }
 	local CMP = { JUMPIFEQ = "==", JUMPIFLE = "<=", JUMPIFLT = "<", JUMPIFNOTEQ = "~=", JUMPIFNOTLE = ">", JUMPIFNOTLT = ">=" }
@@ -571,6 +577,8 @@ do
 		function r.f64() return un("<d") end
 		function r.f32() return un("<f") end
 		function r.skip(n) pos += n end
+		function r.tell() return pos end
+		function r.seek(p) pos = p end
 		function r.bytes(n)
 			if pos + n - 1 > #s then error("unexpected end of bytecode", 0) end
 			local v = string.sub(s, pos, pos + n - 1)
@@ -584,7 +592,7 @@ do
 		local r = reader(s)
 		local version = r.u8()
 		if version == 0 then error("bytecode holds a compile error: " .. s:sub(2, 200), 0) end
-		if version < 3 or version > 6 then error("unsupported Luau bytecode version " .. version, 0) end
+		if (version < 3 or version > MAX_VERSION) and version ~= 100 then error("unsupported Luau bytecode version " .. version, 0) end
 		local typesVersion = version >= 4 and r.u8() or 0
 		local strings = {}
 		for i = 1, r.varint() do strings[i] = r.bytes(r.varint()) end
@@ -596,6 +604,12 @@ do
 		local protos = {}
 		for id = 0, r.varint() - 1 do
 			local p = { id = id }
+			-- v12+: every proto starts with its byte size, so trailing data newer than this reader is skipped exactly
+			local protoEnd
+			if version >= 12 then
+				local size = r.varint()
+				protoEnd = r.tell() + size
+			end
 			p.maxstack, p.numparams, p.nups, p.vararg = r.u8(), r.u8(), r.u8(), r.u8() ~= 0
 			if version >= 4 then
 				p.flags = r.u8()
@@ -619,10 +633,19 @@ do
 					c = { t = "table", keys = keys }
 				elseif t == 6 then c = { t = "closure", v = r.varint() }
 				elseif t == 7 then c = { t = "vector", v = { r.f32(), r.f32(), r.f32(), r.f32() } }
-				elseif t == 8 then -- table with constant values (newer compilers)
-					local keys = {}
-					for q = 1, r.varint() do keys[q] = r.varint(); r.i32() end
-					c = { t = "table", keys = keys }
+				elseif t == 8 then -- v7: table template with constant values (-1 = no value)
+					local keys, vals = {}, {}
+					for q = 1, r.varint() do keys[q] = r.varint(); vals[q] = r.i32() end
+					c = { t = "table", keys = keys, vals = vals }
+				elseif t == 9 then error("integer constants (bytecode v8) aren't supported", 0)
+				elseif t == 10 then -- v10 class shape: name, private counts, property + method name constants
+					local nameK = r.varint()
+					local privFields, privMethods = r.u8(), r.u8()
+					local nProps, nMethods = r.varint(), r.varint()
+					local members = {}
+					for q = 1, nProps + nMethods - privMethods - privFields do members[q] = r.varint() end
+					c = { t = "class", name = nameK, members = members }
+				elseif t == 11 then c = { t = "vector", v = { r.f64(), r.f64(), r.f64(), r.f64() } } -- v13 double vector
 				else error("unknown constant type " .. t .. " in proto " .. id, 0) end
 				p.k[j] = c
 			end
@@ -647,6 +670,11 @@ do
 				end
 				p.upnames = {}
 				for j = 1, r.varint() do p.upnames[j] = str(r.varint()) end
+			end
+			if protoEnd then
+				r.seek(protoEnd) -- feedback vector (v11) + inline cost (v12) and anything newer
+			elseif version >= 11 then
+				for _ = 1, r.varint() do r.u8(); r.varint() end -- feedback slots: kind + pc/shape
 			end
 			protos[id] = p
 		end
@@ -699,12 +727,23 @@ do
 			end
 			return concat(names, ".")
 		elseif t == "table" then
-			local keys = {}
+			local keys, filled = {}, false
 			for i, kk in ipairs(c.keys) do
 				local kc = p.k[kk + 1]
-				keys[i] = kc and kc.t == "str" and (isIdent(kc.v) and kc.v or format("[%q]", kc.v)) or "?"
+				local key = kc and kc.t == "str" and (isIdent(kc.v) and kc.v or format("[%q]", kc.v)) or "?"
+				local vi = c.vals and c.vals[i]
+				if vi and vi >= 0 and p.k[vi + 1] and p.k[vi + 1].t ~= "table" then
+					keys[i] = key .. " = " .. kLit(p, vi); filled = true
+				else keys[i] = key end
+			end
+			if filled then
+				for i, s in ipairs(keys) do if not s:find(" = ", 1, true) then keys[i] = s .. " = nil --[[set below]]" end end
+				return "{ " .. concat(keys, ", ") .. " }"
 			end
 			return "{ --[[" .. concat(keys, ", ") .. "]] }"
+		elseif t == "class" then
+			local nc = p.k[c.name + 1]
+			return "class_shape(" .. format("%q", nc and nc.v or "?") .. ")"
 		elseif t == "closure" then return "proto_" .. c.v
 		elseif t == "vector" then return format("Vector3.new(%s, %s, %s)", numLit(c.v[1]), numLit(c.v[2]), numLit(c.v[3]))
 		end
@@ -751,7 +790,7 @@ do
 			if HAS_AUX[name] then it.aux = code[pc + 2] end
 			ins[#ins + 1] = it
 			if name == "JUMP" or name == "JUMPBACK" or name == "JUMPIF" or name == "JUMPIFNOT" or CMP[name]
-				or name == "FORNPREP" or name == "FORNLOOP" or name:sub(1, 7) == "JUMPXEQ" then
+				or name == "FORNPREP" or name == "FORNLOOP" or name:sub(1, 7) == "JUMPXEQ" or name == "CMPPROTO" then
 				it.target = pc + 1 + d
 			elseif name == "JUMPX" then it.target = pc + 1 + e
 			elseif name == "LOADB" and it.C ~= 0 then it.target = pc + 1 + it.C
@@ -803,6 +842,12 @@ do
 			elseif op == "SETTABLE" then emit(r(B) .. "[" .. r(C) .. "] = " .. r(A), pc)
 			elseif op == "GETTABLEKS" then emit(r(A) .. " = " .. r(B) .. field(p, it.aux), pc)
 			elseif op == "SETTABLEKS" then emit(r(B) .. field(p, it.aux) .. " = " .. r(A), pc)
+			-- userdata-atom forms keep the constant index in the low 16 bits of AUX
+			elseif op == "GETUDATAKS" then emit(r(A) .. " = " .. r(B) .. field(p, band(it.aux, 0xffff)), pc)
+			elseif op == "SETUDATAKS" then emit(r(B) .. field(p, band(it.aux, 0xffff)) .. " = " .. r(A), pc)
+			elseif op == "NAMECALLUDATA" then namecall[A] = { obj = r(B), method = kStr(p, band(it.aux, 0xffff)) or "?" }
+			elseif op == "CMPPROTO" then
+				emit(format("if not isclosureof(%s, proto_%d) then goto L%d end", r(A), it.aux, it.target), pc)
 			elseif op == "GETTABLEN" then emit(r(A) .. " = " .. r(B) .. "[" .. (C + 1) .. "]", pc)
 			elseif op == "SETTABLEN" then emit(r(B) .. "[" .. (C + 1) .. "] = " .. r(A), pc)
 			elseif op == "NEWCLOSURE" then
@@ -814,7 +859,7 @@ do
 					insert(closurePending, kind .. (A == 2 and U(B) or r(B)))
 				end
 			elseif op == "NAMECALL" then namecall[A] = { obj = r(B), method = kStr(p, it.aux) or "?" }
-			elseif op == "CALL" then
+			elseif op == "CALL" or op == "CALLFB" then
 				local nc = namecall[A]
 				namecall[A] = nil
 				local args
@@ -873,7 +918,8 @@ do
 			elseif op == "FORGLOOP" then depth = math.max(1, depth - 1); emit("end  -- generic for", pc)
 			elseif op == "GETVARARGS" then emit((B == 0 and regList(A, -1, pc) or regList(A, B - 1, pc)) .. " = ...", pc)
 			elseif op == "BREAK" then emit("-- debugger break", pc)
-			elseif op == "NOP" or op == "PREPVARARGS" or op == "COVERAGE" or op == "NATIVECALL" or op:sub(1, 8) == "FASTCALL" then
+			elseif op == "NOP" or op == "PREPVARARGS" or op == "COVERAGE" or op == "NATIVECALL" or op:sub(1, 8) == "FASTCALL"
+				or op == "FASTPCALL" then
 				-- no source-level effect (fastcalls fall through to the CALL that follows)
 			else
 				emit(format("-- %s A=%d B=%d C=%d D=%d", op, A, B, C, D), pc)
