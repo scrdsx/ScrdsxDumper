@@ -72,3 +72,9 @@ later ones), so keep the number prefixes in order.
 python build.py          # rebuild ScrdsxDumper.lua
 python build.py --check  # fails if ScrdsxDumper.lua doesn't match src/ (run before committing)
 ```
+
+## Studio won't open an old dump
+
+`python tools/fix_rbxlx.py "<dump folder>/place.rbxlx"` writes `place.fixed.rbxlx` without the objects Studio refuses
+to load (WrapLayer outside a MeshPart, Bone outside a part, Animator outside a Humanoid, ...). New dumps leave those out
+already and list them in `info.txt`.

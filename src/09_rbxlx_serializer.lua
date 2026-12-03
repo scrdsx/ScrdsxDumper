@@ -1,7 +1,7 @@
 ----------------------------------------------------------------------------------------------------
 -- rbxlx serializer (property list comes from the live API dump: everything with Serialization CanSave+CanLoad)
 ----------------------------------------------------------------------------------------------------
-local Ser = { classes = nil, propCache = {}, skippedTypes = {}, propsWritten = 0 }
+local Ser = { classes = nil, propCache = {}, skippedTypes = {}, misplaced = {}, propsWritten = 0 }
 local READ_ALIAS = { Color3uint8 = "Color", size = "Size", shape = "Shape", formFactorRaw = "FormFactor", heat_xml = "Heat",
 	size_xml = "Size", xmlRead_MaxDistance_3 = "RollOffMaxDistance", MaxDistance = "RollOffMaxDistance", archivable = "Archivable" }
 
@@ -30,9 +30,35 @@ function Ser.loadApi()
 				insert(props, { name = m.Name, cat = m.ValueType.Category, type = m.ValueType.Name })
 			end
 		end
-		classes[c.Name] = { super = c.Superclass, props = props }
+		local service = false
+		for _, t in ipairs(c.Tags or {}) do if t == "Service" then service = true end end
+		classes[c.Name] = { super = c.Superclass, props = props, service = service }
 	end
 	Ser.classes = classes
+	return true
+end
+
+function Ser.isA(cls, base)
+	while cls do
+		if cls == base then return true end
+		local c = Ser.classes[cls]
+		cls = c and c.super
+	end
+	return false
+end
+
+-- Where Studio refuses to load a class (found by deserializing every class under a Folder in Studio). Objects that end
+-- up somewhere else (mostly loose nil instances put in _NilInstances) would make the whole file fail to open, so the
+-- writer leaves them out. parentCls is nil for the top level of the file.
+function Ser.parentOk(cls, parentCls)
+	local isA = Ser.isA
+	if cls == "Dragger" or cls == "AdvancedDragger" then return false end
+	if Ser.classes[cls] and Ser.classes[cls].service then return parentCls == nil end
+	if isA(cls, "BaseWrap") then return isA(parentCls, "MeshPart") end -- WrapLayer, WrapTarget, WrapDeformer
+	if cls == "Bone" then return parentCls == nil or isA(parentCls, "BasePart") or isA(parentCls, "Bone") end
+	if cls == "Animator" then return isA(parentCls, "Humanoid") or isA(parentCls, "AnimationController") end
+	if cls == "AdPortal" then return isA(parentCls, "Part") end
+	if cls == "Terrain" then return parentCls == "Workspace" end
 	return true
 end
 

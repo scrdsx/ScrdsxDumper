@@ -977,7 +977,7 @@ end
 ----------------------------------------------------------------------------------------------------
 -- rbxlx serializer (property list comes from the live API dump: everything with Serialization CanSave+CanLoad)
 ----------------------------------------------------------------------------------------------------
-local Ser = { classes = nil, propCache = {}, skippedTypes = {}, propsWritten = 0 }
+local Ser = { classes = nil, propCache = {}, skippedTypes = {}, misplaced = {}, propsWritten = 0 }
 local READ_ALIAS = { Color3uint8 = "Color", size = "Size", shape = "Shape", formFactorRaw = "FormFactor", heat_xml = "Heat",
 	size_xml = "Size", xmlRead_MaxDistance_3 = "RollOffMaxDistance", MaxDistance = "RollOffMaxDistance", archivable = "Archivable" }
 
@@ -1006,9 +1006,35 @@ function Ser.loadApi()
 				insert(props, { name = m.Name, cat = m.ValueType.Category, type = m.ValueType.Name })
 			end
 		end
-		classes[c.Name] = { super = c.Superclass, props = props }
+		local service = false
+		for _, t in ipairs(c.Tags or {}) do if t == "Service" then service = true end end
+		classes[c.Name] = { super = c.Superclass, props = props, service = service }
 	end
 	Ser.classes = classes
+	return true
+end
+
+function Ser.isA(cls, base)
+	while cls do
+		if cls == base then return true end
+		local c = Ser.classes[cls]
+		cls = c and c.super
+	end
+	return false
+end
+
+-- Where Studio refuses to load a class (found by deserializing every class under a Folder in Studio). Objects that end
+-- up somewhere else (mostly loose nil instances put in _NilInstances) would make the whole file fail to open, so the
+-- writer leaves them out. parentCls is nil for the top level of the file.
+function Ser.parentOk(cls, parentCls)
+	local isA = Ser.isA
+	if cls == "Dragger" or cls == "AdvancedDragger" then return false end
+	if Ser.classes[cls] and Ser.classes[cls].service then return parentCls == nil end
+	if isA(cls, "BaseWrap") then return isA(parentCls, "MeshPart") end -- WrapLayer, WrapTarget, WrapDeformer
+	if cls == "Bone" then return parentCls == nil or isA(parentCls, "BasePart") or isA(parentCls, "Bone") end
+	if cls == "Animator" then return isA(parentCls, "Humanoid") or isA(parentCls, "AnimationController") end
+	if cls == "AdPortal" then return isA(parentCls, "Part") end
+	if cls == "Terrain" then return parentCls == "Workspace" end
 	return true
 end
 
@@ -1353,7 +1379,7 @@ local function runDump()
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
 	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
-	Ser.propsWritten, Ser.skippedTypes = 0, {}
+	Ser.propsWritten, Ser.skippedTypes, Ser.misplaced = 0, {}, {}
 	FS.written = 0
 	State.instDone, State.instTotal, State.scriptDone, State.scriptTotal, State.clones = 0, 0, 0, 0, 0
 	startBtn.Text = "Cancel"
@@ -1594,8 +1620,12 @@ local function runDump()
 			local f = FS.stream(out .. "/place.rbxlx")
 			f.w('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n')
 			local fakeRef = 0
-			local function writeNode(node)
+			local function writeNode(node, parentCls)
 				step()
+				if type(node) ~= "table" and not Ser.parentOk(node.ClassName, parentCls) then
+					Ser.misplaced[node.ClassName] = (Ser.misplaced[node.ClassName] or 0) + 1
+					return
+				end
 				if type(node) == "table" then
 					fakeRef += 1
 					f.w('<Item class="' .. node.class .. '" referent="RBXF' .. fakeRef .. '"><Properties>'
@@ -1621,18 +1651,22 @@ local function runDump()
 					parts[#parts + 1] = "</Properties>\n"
 					f.w(concat(parts))
 				end
-				for _, c in ipairs(childrenOf(node)) do writeNode(c) end
+				local myCls = type(node) == "table" and node.class or node.ClassName
+				for _, c in ipairs(childrenOf(node)) do writeNode(c, myCls) end
 				f.w("</Item>\n")
 				State.instDone += 1
 				State.phaseFrac = State.instDone / math.max(1, State.instTotal)
 				subLbl.Text = format("%d / %d instances", State.instDone, State.instTotal)
 			end
-			for _, r in ipairs(roots) do writeNode(r) end
+			for _, r in ipairs(roots) do writeNode(r, nil) end
 			f.w("</roblox>\n")
 			f.close()
 			local sk = {}
 			for t, n in pairs(Ser.skippedTypes) do insert(sk, t .. " x" .. n) end
 			if #sk > 0 then insert(notes, "property types not written: " .. concat(sk, ", ")) end
+			local mp = {}
+			for c, n in pairs(Ser.misplaced) do insert(mp, c .. " x" .. n) end
+			if #mp > 0 then insert(notes, "left out where Studio won't load them (wrong parent): " .. concat(mp, ", ")) end
 		end
 	end
 
