@@ -1068,7 +1068,13 @@ function Ser.encode(prop, v, refs)
 	elseif ty == "string" then return tv == "string" and tag("string", name, esc(v)) or nil
 	elseif ty == "Content" or ty == "ContentId" then
 		local s = tv == "string" and v or (tv ~= "nil" and (pcall(idx, v, "Uri") and v.Uri)) or ""
-		if type(s) ~= "string" or s == "" then return tag("Content", name, "<null></null>") end
+		if type(s) ~= "string" or s == "" then
+			-- an empty new-style Content prop (AudioContent, TextureContent...) is left out instead of written as null:
+			-- executors usually read it back empty even when its legacy twin (SoundId, Texture...) has the asset, and
+			-- Studio won't open a file where the pair disagrees. Left out, Studio fills it from the twin on load.
+			if ty == "Content" then return nil end
+			return tag("Content", name, "<null></null>")
+		end
 		return tag("Content", name, "<url>" .. esc(s) .. "</url>")
 	elseif ty == "ProtectedString" then return tv == "string" and tag("ProtectedString", name, esc(v)) or nil
 	elseif ty == "BinaryString" then return tv == "string" and tag("BinaryString", name, base64(v)) or nil
