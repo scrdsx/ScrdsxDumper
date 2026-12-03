@@ -44,3 +44,31 @@ getgenv().ScrdsxDumper = {
 ```
 
 `getgenv().__ScrdsxDumperRT.Lifter.lift(getscriptbytecode(script))` lifts a single script from the console.
+
+## Source layout
+
+`ScrdsxDumper.lua` is generated: the code lives in `src/`, one file per part, and `build.py` glues them together in
+name order so the loadstring stays one file. The parts share one scope (a local from an earlier part is visible in the
+later ones), so keep the number prefixes in order.
+
+| part | what |
+|---|---|
+| `00_config` | header, `getgenv().ScrdsxDumper` defaults |
+| `01_executor_api` | which executor functions exist, services |
+| `02_helpers` | formatting, paths, the value serializer for remote args |
+| `03_filesystem` | writefile / streamed writes |
+| `04_hud` | the window, stat rows, buttons, drag + toggle |
+| `05_load_monitor` | still-loading detector |
+| `06_remote_spy` | namecall hook, OnClientEvent logging |
+| `07_lifter` | Luau bytecode lifter |
+| `08_decompile` | executor decompile -> lifter fallback, cache |
+| `09_rbxlx_serializer` | API dump, property list, XML encoding per type |
+| `10_dump_state` | phases + shared dump state |
+| `11_streamed_out_keeper` | keeps parts StreamingEnabled unloads during the explore pause |
+| `12_dump` | `runDump`: wait, scan, scripts, explore pause, rbxlx, remotes, info |
+| `13_hud_refresh_and_start` | per-frame HUD update, Start/Continue/Cancel, cleanup |
+
+```
+python build.py          # rebuild ScrdsxDumper.lua
+python build.py --check  # fails if ScrdsxDumper.lua doesn't match src/ (run before committing)
+```

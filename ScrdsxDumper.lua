@@ -11,6 +11,8 @@
 	Config before loading (all optional):
 	  getgenv().ScrdsxDumper = { AutoStart = false, SaveRbxlx = true, Decompiler = "auto", ... }
 	Output: <executor workspace>/ScrdsxDumps/<Game>_<PlaceId>_<time>/
+
+	This file is BUILT from src/*.lua by build.py: edit the parts there, then run `python build.py`.
 ]]
 
 local env = getgenv and getgenv() or _G
