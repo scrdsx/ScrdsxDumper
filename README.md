@@ -23,7 +23,11 @@ scan -> decompile -> rbxlx -> remotes. After the snapshot it shows `+N since sna
 
 **Decompiler:** executor `decompile` first; if it's missing, errors, times out or returns junk, the built-in Luau bytecode
 lifter runs on `getscriptbytecode` (handles Roblox's x227 opcode encoding). The lifter gives a register-level listing with
-inlined constants, imports, method calls, loops and line numbers, not the original source. Identical bytecode is decompiled once.
+inlined constants, imports, method calls, loops and line numbers, not the original source.
+
+Copies of the same script (same hash / bytecode) are grouped first and decompiled once; `_index.txt` maps every copy to
+the file it shares. `DecompileWorkers` (default 6) runs that many decompiles at once; set it to 1 if your executor's
+`decompile` breaks when calls overlap. `WriteClones = true` also writes a file per copy.
 
 **Remote spy:** on from load. Outgoing `FireServer`/`InvokeServer` via a `__namecall` hook (needs `hookmetamethod`),
 incoming `OnClientEvent` via connections. Live log also goes to `ScrdsxDumps/remote_log_live.txt`.
@@ -33,6 +37,7 @@ Config (set before the loadstring, all optional):
 ```lua
 getgenv().ScrdsxDumper = {
 	AutoStart = false, SaveRbxlx = true, DumpScripts = true, Decompiler = "auto", -- "executor" / "lifter"
+	DecompileWorkers = 6, DecompileTimeout = 12, WriteClones = false,
 	SettleSeconds = 3, SettleRate = 20, MaxWait = 90, IncludeNil = true, CaptureRemotes = true,
 	SpyIgnore = { MouseUpdate = true }, ApiDumpJson = nil, -- paste API-Dump.json here if HttpGet is blocked
 }

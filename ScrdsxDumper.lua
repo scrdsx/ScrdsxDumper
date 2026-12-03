@@ -27,6 +27,8 @@ local CFG = {
 	DumpScripts = true,
 	Decompiler = "auto", -- "auto" (executor, lifter on failure) | "executor" | "lifter"
 	DecompileTimeout = 12,
+	DecompileWorkers = 6, -- decompiles in flight at once (set 1 if your executor's decompile breaks when overlapped)
+	WriteClones = false, -- also write a .lua file for every copy of a script (the index lists them either way)
 	IncludeNil = true,
 	IncludeLocalPlayer = true, -- PlayerGui / Backpack / PlayerScripts into _LocalPlayer
 	CaptureRemotes = true, -- remote spy runs from load, not only during the dump
@@ -84,6 +86,12 @@ local function fmtBytes(n)
 	if n >= 1048576 then return format("%.2f MB", n / 1048576) end
 	if n >= 1024 then return format("%.1f KB", n / 1024) end
 	return n .. " B"
+end
+
+local function kfmt(n)
+	if n >= 1e6 then return format("%.1fM", n / 1e6) end
+	if n >= 1e4 then return format("%.1fk", n / 1e3) end
+	return tostring(n)
 end
 
 local function safeName(s)
@@ -260,7 +268,7 @@ do
 	end
 end
 
-local W, H = 400, 236
+local W, H = 440, 236
 local main = make("Frame", { Parent = gui, Size = UDim2.fromOffset(W, H), Position = UDim2.new(0, 24, 0.5, -H / 2),
 	BackgroundColor3 = C.bg, BorderSizePixel = 0 }, { corner(10), make("UIStroke", { Color = C.line, Thickness = 1 }) })
 local header = make("Frame", { Parent = main, Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 })
@@ -293,11 +301,16 @@ local phaseFill = make("Frame", { Parent = phaseBar, Size = UDim2.new(0, 0, 1, 0
 local stats = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 84), Position = UDim2.fromOffset(0, 60), BackgroundColor3 = C.panel,
 	BorderSizePixel = 0 }, { corner(6) })
 local statLbls = {}
+-- one rich-text label per stat (title + value in the same label), so a bigger text size can never overlap them
 local function statRow(key, title, col, row)
-	local x, y = col == 1 and 10 or (W - 24) / 2 + 4, 6 + row * 19
-	label({ Parent = stats, Text = title, TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(62, 16) })
-	statLbls[key] = label({ Parent = stats, Text = "-", TextSize = 11, Position = UDim2.fromOffset(x + 62, y),
-		Size = UDim2.fromOffset((W - 24) / 2 - 76, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+	local half = (W - 24) / 2
+	local l = label({ Parent = stats, Text = "", RichText = true, TextSize = 11, Position = UDim2.fromOffset(col == 1 and 10 or half + 4, 6 + row * 19),
+		Size = UDim2.fromOffset(half - 14, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+	statLbls[key] = { set = function(value, color)
+		l.Text = '<font color="#8A90A0">' .. title .. "</font>  " .. value
+		l.TextColor3 = color or C.text
+	end }
+	statLbls[key].set("-")
 end
 statRow("inst", "Instances", 1, 0) statRow("saved", "Saved", 2, 0)
 statRow("scripts", "Scripts", 1, 1) statRow("remotes", "Remotes", 2, 1)
@@ -355,19 +368,19 @@ end
 ----------------------------------------------------------------------------------------------------
 -- load monitor (runs all the time: tells you if the game is still pulling stuff in)
 ----------------------------------------------------------------------------------------------------
-local Load = { added = 0, rate = 0, queue = 0, sinceSnapshot = nil }
+-- counts NET growth (added - removed): games that spawn and delete effects all the time would otherwise never look settled
+local Load = { net = 0, rate = 0, queue = 0, snapshotAt = nil, sinceSnapshot = nil }
 do
 	local samples = {}
-	track(game.DescendantAdded:Connect(function()
-		Load.added += 1
-		if Load.sinceSnapshot then Load.sinceSnapshot += 1 end
-	end))
+	track(game.DescendantAdded:Connect(function() Load.net += 1 end))
+	track(game.DescendantRemoving:Connect(function() Load.net -= 1 end))
 	task.spawn(function()
 		while RT.alive do
-			insert(samples, { os.clock(), Load.added })
+			insert(samples, { os.clock(), Load.net })
 			while #samples > 1 and os.clock() - samples[1][1] > 2 do table.remove(samples, 1) end
 			local a, b = samples[1], samples[#samples]
-			Load.rate = (b[1] - a[1]) > 0.2 and (b[2] - a[2]) / (b[1] - a[1]) or 0
+			Load.rate = (b[1] - a[1]) > 0.2 and math.max(0, (b[2] - a[2]) / (b[1] - a[1])) or 0
+			Load.sinceSnapshot = Load.snapshotAt and (Load.net - Load.snapshotAt) or nil
 			Load.queue = ContentProvider.RequestQueueSize
 			task.wait(0.25)
 		end
@@ -874,13 +887,25 @@ local function withTimeout(fn, arg, t)
 	return res, err
 end
 
-function Dec.run(scr)
-	local bytecode
-	if X.getscriptbytecode then
-		local ok, bc = pcall(X.getscriptbytecode, scr)
-		if ok and type(bc) == "string" and #bc > 0 then bytecode = bc end
+local function fetchBytecode(scr)
+	if not X.getscriptbytecode then return nil end
+	local ok, bc = pcall(X.getscriptbytecode, scr)
+	return ok and type(bc) == "string" and #bc > 0 and bc or nil
+end
+
+-- identity of a script's code: the executor hash when there is one (cheap), else the bytecode itself
+function Dec.key(scr)
+	if X.getscripthash then
+		local ok, h = pcall(X.getscripthash, scr)
+		if ok and type(h) == "string" and #h > 0 then return h, nil end
 	end
-	local key = bytecode or (X.getscripthash and select(2, pcall(X.getscripthash, scr)))
+	local bc = fetchBytecode(scr)
+	return bc, bc
+end
+
+function Dec.run(scr, bytecode)
+	bytecode = bytecode or fetchBytecode(scr)
+	local key = bytecode
 	if key and Dec.cache[key] then Dec.cached += 1 return Dec.cache[key].src, Dec.cache[key].how end
 
 	local src, how, why
@@ -1163,11 +1188,11 @@ end
 
 local function runDump()
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
-	Load.sinceSnapshot = nil
+	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
 	Ser.propsWritten, Ser.skippedTypes = 0, {}
 	FS.written = 0
-	State.instDone, State.instTotal, State.scriptDone, State.scriptTotal = 0, 0, 0, 0
+	State.instDone, State.instTotal, State.scriptDone, State.scriptTotal, State.clones = 0, 0, 0, 0, 0
 	startBtn.Text = "Cancel"
 
 	local gameName = "Place"
@@ -1198,7 +1223,7 @@ local function runDump()
 			end
 		end
 	end
-	Load.sinceSnapshot = 0
+	Load.snapshotAt, Load.sinceSnapshot = Load.net, 0
 
 	-- 2) scan: referents, tree.txt, script list
 	setPhase("scan", "walking the tree")
@@ -1243,28 +1268,95 @@ local function runDump()
 	local sources = {}
 	local scriptLog = {}
 	if CFG.DumpScripts then
-		setPhase("scripts", #scripts .. " scripts")
-		local used = {}
+		-- group copies first: games clone the same script into every model, so 40k scripts are often a few hundred unique ones
+		setPhase("scripts", "grouping " .. #scripts .. " scripts by bytecode")
+		local groups, order = {}, {}
 		for i, s in ipairs(scripts) do
 			step()
-			subLbl.Text = format("%d / %d  %s", i, #scripts, s.Name)
-			local src, how = Dec.run(s)
-			sources[s] = src
-			local rel = {}
-			local cur = s
+			local key, bc = Dec.key(s)
+			key = key or s
+			local g = groups[key]
+			if not g then
+				g = { list = {}, bytecode = bc }
+				groups[key] = g
+				insert(order, g)
+			end
+			insert(g.list, s)
+			if i % 250 == 0 then
+				State.phaseFrac = 0.05 * i / #scripts
+				subLbl.Text = format("grouping %d / %d  (%d unique)", i, #scripts, #order)
+			end
+		end
+		groups = nil
+		State.scriptTotal, State.clones = #order, #scripts - #order
+
+		local used = {}
+		local function filePath(s)
+			local rel, cur = {}, s
 			while cur and cur ~= game do insert(rel, 1, safeName(cur.Name)); cur = cur.Parent end
 			if not cur then insert(rel, 1, "_nil") end
 			local path = concat(rel, "/")
 			local p2, n = path, 1
 			while used[p2] do n += 1; p2 = path .. "_" .. n end
 			used[p2] = true
-			local header = format("-- %s\n-- %s | decompiler: %s\n\n", fullName(s), s.ClassName, how)
-			FS.write(out .. "/scripts/" .. p2 .. ".lua", header .. src)
-			insert(scriptLog, format("%-8s %-12s %s", how, s.ClassName, fullName(s)))
-			State.scriptDone = i
-			State.phaseFrac = i / math.max(1, #scripts)
+			return p2
 		end
-		FS.write(out .. "/scripts/_index.txt", concat(scriptLog, "\n"))
+		local function saveGroup(g, src, how)
+			local first = g.list[1]
+			local firstPath = filePath(first)
+			local copies = #g.list > 1 and format("-- %d copies in the game (see _index.txt)\n", #g.list) or ""
+			FS.write(out .. "/scripts/" .. firstPath .. ".lua",
+				format("-- %s\n-- %s | decompiler: %s\n%s\n", fullName(first), first.ClassName, how, copies) .. src)
+			for i, s in ipairs(g.list) do
+				sources[s] = src
+				if i == 1 then
+					insert(scriptLog, format("%-8s %-12s %s", how, s.ClassName, fullName(s)))
+				else
+					if CFG.WriteClones then
+						FS.write(out .. "/scripts/" .. filePath(s) .. ".lua", format("-- %s\n-- copy of %s\n\n", fullName(s), firstPath) .. src)
+					end
+					insert(scriptLog, format("%-8s %-12s %s  = %s", "copy", s.ClassName, fullName(s), firstPath))
+				end
+				if i % 200 == 0 then task.wait() end
+			end
+		end
+
+		-- several decompiles in flight at once: web-backed executor decompilers spend most of their time waiting
+		local nextIdx, doneN, alive = 0, 0, 0
+		local tStart = os.clock()
+		local function worker()
+			while not State.cancel do
+				nextIdx += 1
+				local g = order[nextIdx]
+				if not g then return end
+				local ok, src, how = pcall(Dec.run, g.list[1], g.bytecode)
+				if not ok then src, how = "-- decompile crashed: " .. tostring(src), "failed"; Dec.failed += 1 end
+				g.bytecode = nil
+				saveGroup(g, src, how)
+				doneN += 1
+				State.scriptDone = doneN
+				State.phaseFrac = 0.05 + 0.95 * doneN / math.max(1, #order)
+			end
+		end
+		local workers = math.clamp(math.floor(CFG.DecompileWorkers or 1), 1, 32)
+		for _ = 1, workers do
+			alive += 1
+			task.spawn(function()
+				local ok, e = pcall(worker)
+				if not ok then warn("[Scrdsx Dumper] decompile worker: " .. tostring(e)) end
+				alive -= 1
+			end)
+		end
+		while alive > 0 do
+			task.wait(0.2)
+			if State.cancel then error("cancelled", 0) end
+			local el = os.clock() - tStart
+			local eta = doneN > 0 and (el / doneN) * (#order - doneN) or nil
+			subLbl.Text = format("%d / %d unique (%d copies skipped)%s", doneN, #order, State.clones,
+				eta and format("  ~%s left", eta >= 60 and format("%dm%02ds", eta // 60, eta % 60) or format("%ds", eta)) or "")
+		end
+		FS.write(out .. "/scripts/_index.txt", format("-- %d scripts, %d unique, %d copies\n", #scripts, #order, State.clones)
+			.. concat(scriptLog, "\n"))
 	end
 
 	-- 4) rbxlx
@@ -1355,8 +1447,8 @@ local function runDump()
 		"PlaceId:    " .. game.PlaceId, "GameId:     " .. game.GameId, "PlaceVer:   " .. game.PlaceVersion,
 		"JobId:      " .. game.JobId, "date:       " .. os.date("%Y-%m-%d %H:%M:%S"), "executor:   " .. exec,
 		"streaming:  " .. tostring(game:GetService("Workspace").StreamingEnabled), "",
-		"instances:  " .. State.instTotal, "scripts:    " .. #scripts .. format(" (executor %d, lifter %d, failed %d, cache hits %d)",
-			Dec.exec, Dec.lifted, Dec.failed, Dec.cached),
+		"instances:  " .. State.instTotal, "scripts:    " .. #scripts .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
+			State.scriptTotal, State.clones or 0, Dec.exec, Dec.lifted, Dec.failed),
 		"remotes:    " .. #list, "properties: " .. Ser.propsWritten, format("time:       %.1fs", State.t1 - State.t0), "",
 		"executor functions present:",
 	}
@@ -1377,26 +1469,23 @@ track(RunService.RenderStepped:Connect(function(dt)
 	phaseFill.Size = UDim2.new(math.clamp(State.phaseFrac or 0, 0, 1), 0, 1, 0)
 	pctLbl.Text = math.floor(target * 100 + 0.5) .. "%"
 
-	statLbls.inst.Text = State.instTotal > 0 and (State.instDone .. " / " .. State.instTotal) or "-"
-	statLbls.saved.Text = fmtBytes(FS.written)
-	statLbls.scripts.Text = State.scriptTotal > 0 and (State.scriptDone .. " / " .. State.scriptTotal) or "-"
-	statLbls.remotes.Text = format("%d  (out %d / in %d)", Spy.count, Spy.outN, Spy.inN)
-	statLbls.decomp.Text = format("exec %d  lift %d  fail %d", Dec.exec, Dec.lifted, Dec.failed)
-	statLbls.props.Text = tostring(Ser.propsWritten)
+	statLbls.inst.set(State.instTotal > 0 and (kfmt(State.instDone) .. " / " .. kfmt(State.instTotal)) or "-")
+	statLbls.saved.set(fmtBytes(FS.written))
+	statLbls.scripts.set(State.scriptTotal > 0 and format("%s / %s%s", kfmt(State.scriptDone), kfmt(State.scriptTotal),
+		(State.clones or 0) > 0 and (" (+" .. kfmt(State.clones) .. " copies)") or "") or "-")
+	statLbls.remotes.set(format("%d  (%s out / %s in)", Spy.count, kfmt(Spy.outN), kfmt(Spy.inN)))
+	statLbls.decomp.set(format("exec %d  lift %d  fail %d", Dec.exec, Dec.lifted, Dec.failed))
+	statLbls.props.set(kfmt(Ser.propsWritten))
 	local t0 = State.t0
-	statLbls.time.Text = t0 and format("%.1fs", (State.t1 or os.clock()) - t0) or "-"
+	statLbls.time.set(t0 and format("%.1fs", (State.t1 or os.clock()) - t0) or "-")
 
 	local busy = Load.busy()
-	local l = statLbls.load
-	if Load.sinceSnapshot and Load.sinceSnapshot > 0 then
-		l.Text = format("+%d since snapshot%s", Load.sinceSnapshot, busy and " (loading)" or "")
-		l.TextColor3 = C.warn
+	if Load.sinceSnapshot and Load.sinceSnapshot > 25 then
+		statLbls.load.set(format("+%s new since dump", kfmt(Load.sinceSnapshot)), C.warn)
 	elseif busy then
-		l.Text = format("yes  +%d/s, %d queued", Load.rate, Load.queue)
-		l.TextColor3 = C.warn
+		statLbls.load.set(format("+%d/s, %d queued", Load.rate, Load.queue), C.warn)
 	else
-		l.Text = "settled"
-		l.TextColor3 = C.good
+		statLbls.load.set("settled", C.good)
 	end
 end))
 
