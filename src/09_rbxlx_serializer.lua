@@ -3,7 +3,26 @@
 ----------------------------------------------------------------------------------------------------
 local Ser = { classes = nil, propCache = {}, skippedTypes = {}, misplaced = {}, propsWritten = 0 }
 local READ_ALIAS = { Color3uint8 = "Color", size = "Size", shape = "Shape", formFactorRaw = "FormFactor", heat_xml = "Heat",
-	size_xml = "Size", xmlRead_MaxDistance_3 = "RollOffMaxDistance", MaxDistance = "RollOffMaxDistance", archivable = "Archivable" }
+	size_xml = "Size", xmlRead_MaxDistance_3 = "RollOffMaxDistance", MaxDistance = "RollOffMaxDistance", archivable = "Archivable",
+	opacity_xml = "Opacity", riseVelocity_xml = "RiseVelocity", MaterialVariantSerialized = "MaterialVariant",
+	Part0Internal = "Part0", Part1Internal = "Part1" }
+
+-- Props Studio saves under an internal name the API dump never lists (it marks the public twin CanSave=false), from
+-- rbx-dom's patches/*.yml SerializesAs entries. Without these every part loaded with the default Size and grey Color,
+-- MeshParts with no InitialSize (so Studio scaled the mesh by Size/1,1,1: huge), Balls/Cylinders as blocks and welds unlinked.
+local EXTRA_PROPS = {
+	BasePart = { { name = "size", cat = "DataType", type = "Vector3" }, { name = "Color3uint8", cat = "DataType", type = "Color3uint8" },
+		{ name = "MaterialVariantSerialized", cat = "Primitive", type = "string" } },
+	FormFactorPart = { { name = "formFactorRaw", cat = "Enum", type = "FormFactor" } },
+	Part = { { name = "shape", cat = "Enum", type = "PartType" } },
+	MeshPart = { { name = "InitialSize", cat = "DataType", type = "Vector3" } },
+	PartOperation = { { name = "InitialSize", cat = "DataType", type = "Vector3" } },
+	Model = { { name = "ScaleFactor", cat = "Primitive", type = "float" } },
+	Fire = { { name = "size_xml", cat = "Primitive", type = "float" }, { name = "heat_xml", cat = "Primitive", type = "float" } },
+	Smoke = { { name = "size_xml", cat = "Primitive", type = "float" }, { name = "opacity_xml", cat = "Primitive", type = "float" },
+		{ name = "riseVelocity_xml", cat = "Primitive", type = "float" } },
+	WeldConstraint = { { name = "Part0Internal", cat = "Class", type = "BasePart" }, { name = "Part1Internal", cat = "Class", type = "BasePart" } },
+}
 
 local function httpGet(url)
 	local ok, body = pcall(function() return game:HttpGet(url) end)
@@ -33,6 +52,14 @@ function Ser.loadApi()
 		local service = false
 		for _, t in ipairs(c.Tags or {}) do if t == "Service" then service = true end end
 		classes[c.Name] = { super = c.Superclass, props = props, service = service }
+	end
+	for cls, extra in pairs(EXTRA_PROPS) do
+		local c = classes[cls]
+		if c then
+			local have = {}
+			for _, p in ipairs(c.props) do have[p.name] = true end
+			for _, p in ipairs(extra) do if not have[p.name] then insert(c.props, p) end end
+		end
 	end
 	Ser.classes = classes
 	return true
@@ -89,17 +116,30 @@ function Ser.propsFor(cls)
 end
 
 local function idx(i, n) return i[n] end
+local function getScale(i) return i:GetScale() end
 function Ser.read(inst, prop)
 	local ok, v = pcall(idx, inst, prop.name)
 	if ok then return true, v end
-	if X.gethiddenproperty then
-		local ok2, v2 = pcall(X.gethiddenproperty, inst, prop.name)
-		if ok2 then return true, v2 end
-	end
+	-- the public twin first: executors' gethiddenproperty returns odd shapes for some internal props (Color3uint8 as
+	-- a packed number or 0-255 Color3), while the public one is always the real typed value
 	local alias = READ_ALIAS[prop.name]
 	if alias then
 		ok, v = pcall(idx, inst, alias)
 		if ok then return true, v end
+	end
+	if prop.name == "ScaleFactor" then
+		ok, v = pcall(getScale, inst)
+		if ok then return true, v end
+	end
+	if X.gethiddenproperty then
+		local ok2, v2 = pcall(X.gethiddenproperty, inst, prop.name)
+		if ok2 and v2 ~= nil then return true, v2 end
+	end
+	-- InitialSize (the mesh's own size; Studio scales the mesh by Size/InitialSize) has no public twin; MeshSize holds
+	-- the same bounds once the mesh has loaded. Zero means it hadn't, and writing 0,0,0 would break the part.
+	if prop.name == "InitialSize" then
+		ok, v = pcall(idx, inst, "MeshSize")
+		if ok and typeof(v) == "Vector3" and v.Magnitude > 0 then return true, v end
 	end
 	return false
 end
@@ -179,7 +219,8 @@ function Ser.encode(prop, v, refs)
 		return tag("CoordinateFrame", name, cfBody(v))
 	elseif tv == "Color3" then
 		if ty == "Color3uint8" then
-			local r, g, b = math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5)
+			local function u8(c) return math.clamp(math.floor(c * 255 + 0.5), 0, 255) end
+			local r, g, b = u8(v.R), u8(v.G), u8(v.B)
 			return tag("Color3uint8", name, tostring(4278190080 + r * 65536 + g * 256 + b))
 		end
 		return tag("Color3", name, "<R>" .. xnum(v.R) .. "</R><G>" .. xnum(v.G) .. "</G><B>" .. xnum(v.B) .. "</B>")
