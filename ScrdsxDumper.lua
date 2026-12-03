@@ -981,19 +981,17 @@ function Ser.propsFor(cls)
 		end
 		cur = Ser.classes[cur].super
 	end
-	-- Studio refuses a file holding both a legacy ContentId prop (Texture, MeshId, TextureID, ColorMap...) and its new
-	-- Content-typed twin (TextureContent, MeshContent, ColorMapContent...) when they disagree, and the twin usually reads
-	-- back empty from an executor. Keep the legacy one only; Studio fills the twin from it on load.
-	local legacy = {}
-	for _, p in ipairs(list) do if p.type == "ContentId" then legacy[p.name] = true end end
-	local kept = {}
-	for _, p in ipairs(list) do
-		local base = p.type == "Content" and p.name:match("^(.-)Content$")
-		if not (base and base ~= "" and (legacy[base] or legacy[base .. "Id"] or legacy[base .. "ID"])) then
-			insert(kept, p)
-		end
+	-- Studio refuses a file holding both a legacy ContentId prop (SoundId, Texture, MeshId, ColorMap...) and its new
+	-- Content-typed twin (AudioContent, TextureContent, MeshContent...) when it reads them as different, and the twins'
+	-- names don't follow one pattern (SoundId <-> AudioContent). So a class that has any legacy ContentId prop writes
+	-- none of its Content-typed props; Studio fills every twin from the legacy value on load.
+	local hasLegacy = false
+	for _, p in ipairs(list) do if p.type == "ContentId" then hasLegacy = true break end end
+	if hasLegacy then
+		local kept = {}
+		for _, p in ipairs(list) do if p.type ~= "Content" then insert(kept, p) end end
+		list = kept
 	end
-	list = kept
 	Ser.propCache[cls] = list
 	return list
 end
@@ -1075,7 +1073,9 @@ function Ser.encode(prop, v, refs)
 			if ty == "Content" then return nil end
 			return tag("Content", name, "<null></null>")
 		end
-		return tag("Content", name, "<url>" .. esc(s) .. "</url>")
+		-- legacy ContentId is <url>; the new Content type uses <uri> (only reached for classes with no legacy twin)
+		local el = ty == "Content" and "uri" or "url"
+		return tag("Content", name, "<" .. el .. ">" .. esc(s) .. "</" .. el .. ">")
 	elseif ty == "ProtectedString" then return tv == "string" and tag("ProtectedString", name, esc(v)) or nil
 	elseif ty == "BinaryString" then return tv == "string" and tag("BinaryString", name, base64(v)) or nil
 	elseif tv == "Vector3" then return tag("Vector3", name, xyz(v))
