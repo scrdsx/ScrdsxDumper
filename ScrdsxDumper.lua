@@ -5,6 +5,7 @@
 	  * waits until the game stops streaming/loading in (shows +inst/s and the asset queue)
 	  * decompiles every client-visible script (executor decompile, falls back to the built-in Luau bytecode lifter)
 	  * saves the place as .rbxlx (properties from the live API dump), plus tree.txt, info.txt
+	  * after the scripts it pauses: drive around so the map streams in, press "Continue to map" (streamed-out parts are kept)
 	  * remote spy: logs outgoing FireServer/InvokeServer and incoming OnClientEvent, writes replay snippets
 
 	Config before loading (all optional):
@@ -29,6 +30,10 @@ local CFG = {
 	DecompileTimeout = 12,
 	DecompileWorkers = 6, -- decompiles in flight at once (set 1 if your executor's decompile breaks when overlapped)
 	WriteClones = false, -- also write a .lua file for every copy of a script (the index lists them either way)
+	PauseBeforeMap = true, -- after the scripts, wait for "Continue to map" so you can drive around and stream the map in
+	KeepStreamedOut = true, -- while paused, copy whatever StreamingEnabled unloads behind you so the .rbxlx still has it
+	KeepMinLife = 1.5, -- parts that appear and vanish faster than this (seconds) are effects/bullets, not map: not kept
+	KeepMax = 100000, -- most streamed-out pieces kept
 	IncludeNil = true,
 	IncludeLocalPlayer = true, -- PlayerGui / Backpack / PlayerScripts into _LocalPlayer
 	CaptureRemotes = true, -- remote spy runs from load, not only during the dump
@@ -1125,10 +1130,101 @@ end
 ----------------------------------------------------------------------------------------------------
 -- the dump
 ----------------------------------------------------------------------------------------------------
-local PHASES = { { "wait", "Waiting for the game to load", 0.08 }, { "scan", "Scanning instances", 0.07 },
-	{ "scripts", "Decompiling scripts", 0.40 }, { "rbxlx", "Saving place (.rbxlx)", 0.40 }, { "extra", "Writing remotes + info", 0.05 } }
+local PHASES = { { "wait", "Waiting for the game to load", 0.05 }, { "scan", "Scanning instances", 0.05 },
+	{ "scripts", "Decompiling scripts", 0.35 }, { "explore", "Scripts saved: explore the map", 0 },
+	{ "rescan", "Scanning instances again", 0.05 }, { "newscripts", "Decompiling newly loaded scripts", 0.05 },
+	{ "rbxlx", "Saving place (.rbxlx)", 0.40 }, { "extra", "Writing remotes + info", 0.05 } }
 local State = { running = false, phase = nil, phaseFrac = 0, pct = 0, t0 = nil, t1 = nil, out = nil, cancel = false,
-	instTotal = 0, instDone = 0, scriptTotal = 0, scriptDone = 0 }
+	waiting = false, instTotal = 0, instDone = 0, scriptTotal = 0, scriptDone = 0 }
+
+----------------------------------------------------------------------------------------------------
+-- streamed-out keeper: during the explore pause, anything StreamingEnabled unloads behind you is cloned so the map
+-- save still has it. Signals are deferred, so by the time DescendantRemoving runs the removed piece's Parent is already
+-- nil: parents are remembered ahead of time in parentOf.
+----------------------------------------------------------------------------------------------------
+local Keep = { on = false, byParent = {}, of = {}, clones = {}, n = 0, conns = {},
+	parentOf = setmetatable({}, { __mode = "k" }), addedAt = setmetatable({}, { __mode = "k" }) }
+local function keepClass(d) return (d:IsA("BasePart") and not d:IsA("Terrain")) or d:IsA("Model") end
+function Keep.stop()
+	Keep.on = false
+	for _, c in ipairs(Keep.conns) do pcall(function() c:Disconnect() end) end
+	Keep.conns = {}
+end
+function Keep.clear()
+	Keep.stop()
+	Keep.byParent, Keep.of, Keep.clones, Keep.n = {}, {}, {}, 0
+	Keep.parentOf = setmetatable({}, { __mode = "k" })
+	Keep.addedAt = setmetatable({}, { __mode = "k" })
+end
+local function keepable(d, ws)
+	if not keepClass(d) then return false end
+	local t = Keep.addedAt[d]
+	if t and os.clock() - t < CFG.KeepMinLife then return false end -- spawned and gone again: effects, bullets, debris
+	if d:IsA("Model") and d:FindFirstChildOfClass("Humanoid") and Players:FindFirstChild(d.Name) then return false end
+	local cam = ws.CurrentCamera
+	local p = d.Parent or Keep.parentOf[d]
+	if not p then return false end
+	while p and p ~= ws do
+		if Keep.of[p] or p == cam then return false end -- an ancestor going out is already kept with its children
+		if p:IsA("Model") and p:FindFirstChildOfClass("Humanoid") and Players:FindFirstChild(p.Name) then return false end
+		p = p.Parent or Keep.parentOf[p]
+	end
+	return p == ws
+end
+function Keep.start()
+	Keep.clear()
+	Keep.on = true
+	local ws = workspace
+	insert(Keep.conns, ws.DescendantAdded:Connect(function(d)
+		Keep.addedAt[d] = os.clock()
+		if keepClass(d) then Keep.parentOf[d] = d.Parent end
+		local k = Keep.of[d]
+		if k then -- the same instance streamed back in: use the live one again
+			Keep.of[d] = nil
+			local set = Keep.byParent[k.parent]
+			if set and set[k.clone] then set[k.clone] = nil; Keep.clones[k.clone] = nil; Keep.n -= 1 end
+		end
+	end))
+	insert(Keep.conns, ws.DescendantRemoving:Connect(function(d)
+		if not Keep.on or Keep.of[d] or Keep.n >= CFG.KeepMax then return end
+		local ok, yes = pcall(keepable, d, ws)
+		if not ok or not yes then return end
+		local okc, c = pcall(d.Clone, d) -- nil when Archivable is off
+		if not okc or not c then return end
+		local parent = d.Parent or Keep.parentOf[d]
+		Keep.of[d] = { clone = c, parent = parent }
+		Keep.clones[c] = true
+		local set = Keep.byParent[parent]
+		if not set then set = {}; Keep.byParent[parent] = set end
+		set[c] = true
+		Keep.n += 1
+	end))
+	-- remember where everything already loaded sits (yields so a big map doesn't freeze the game)
+	task.spawn(function()
+		local ok, all = pcall(ws.GetDescendants, ws)
+		if not ok then return end
+		for i, d in ipairs(all) do
+			if not Keep.on then return end
+			if Keep.parentOf[d] == nil and keepClass(d) then Keep.parentOf[d] = d.Parent end
+			if i % 4000 == 0 then task.wait() end
+		end
+	end)
+end
+function Keep.childrenOf(node)
+	local set = Keep.byParent[node]
+	if not set then return nil end
+	local out = {}
+	for c in pairs(set) do insert(out, c) end
+	return out
+end
+function Keep.orphans() -- kept pieces whose old parent is gone too
+	local out = {}
+	for parent, set in pairs(Keep.byParent) do
+		local ok, inGame = pcall(parent.IsDescendantOf, parent, game)
+		if not (ok and inGame) then for c in pairs(set) do insert(out, c) end end
+	end
+	return out
+end
 
 local function setPhase(key, sub)
 	State.phase, State.phaseFrac = key, 0
@@ -1182,7 +1278,8 @@ local function gatherRoots()
 		if ok and type(list) == "table" then
 			local keep, seen = {}, {}
 			for _, i in ipairs(list) do
-				if typeof(i) == "Instance" and not seen[i] and i ~= gui and not CFG.SkipClasses[i.ClassName] then
+				if typeof(i) == "Instance" and not seen[i] and i ~= gui and not CFG.SkipClasses[i.ClassName]
+					and not Keep.clones[i] and not Keep.of[i] then -- kept streamed-out pieces are placed back below
 					seen[i] = true
 					insert(keep, i)
 				end
@@ -1190,13 +1287,19 @@ local function gatherRoots()
 			insert(roots, { fake = true, class = "Folder", name = "_NilInstances", children = keep })
 		end
 	end
+	local orphans = Keep.orphans()
+	if #orphans > 0 then insert(roots, { fake = true, class = "Folder", name = "_StreamedOut", children = orphans }) end
 	return roots
 end
 
+-- live children plus any kept streamed-out pieces that used to sit here
 local function childrenOf(node)
 	if type(node) == "table" then return node.children end
 	local ok, k = pcall(node.GetChildren, node)
-	return ok and k or {}
+	k = ok and k or {}
+	local kept = Keep.childrenOf(node)
+	if kept then table.move(kept, 1, #kept, #k + 1, k) end
+	return k
 end
 
 local function runDump()
@@ -1238,32 +1341,10 @@ local function runDump()
 	end
 	Load.snapshotAt, Load.sinceSnapshot = Load.net, 0
 
-	-- 2) scan: referents, tree.txt, script list
-	setPhase("scan", "walking the tree")
-	local roots = gatherRoots()
-	local refs, refN = {}, 0
-	local scripts, scriptSeen = {}, {}
-	local tree = FS.stream(out .. "/tree.txt")
-	local function scan(node, depth)
-		step()
-		local isFake = type(node) == "table"
-		if not isFake then
-			if CFG.SkipClasses[node.ClassName] or node == gui then return end
-			refN += 1
-			refs[node] = "RBX" .. refN
-			if isClientScript(node) and not scriptSeen[node] then scriptSeen[node] = true; insert(scripts, node) end
-		end
-		State.instTotal += 1
-		tree.w(string.rep("  ", depth) .. (isFake and node.name or node.Name) .. "  [" .. (isFake and node.class or node.ClassName) .. "]\n")
-		for _, c in ipairs(childrenOf(node)) do scan(c, depth + 1) end
-		State.phaseFrac = math.min(0.95, State.instTotal / 50000)
-		subLbl.Text = State.instTotal .. " instances found"
-	end
-	for _, r in ipairs(roots) do scan(r, 0) end
-	tree.close()
-	-- running / loaded scripts that live outside the dumped roots. Roblox's own engine scripts (CorePackages, CoreGui,
-	-- RobloxReplicatedStorage) show up here too because core scripts require them; they aren't the game's and the
-	-- lifter can't read their bytecode, so leave them out.
+	-- 2) scan: referents, tree.txt, script list. Runs again after the explore pause so the map save sees what streamed in.
+	local roots, refs, refN, scripts
+	-- Roblox's own engine scripts (CorePackages, CoreGui, RobloxReplicatedStorage) show up in getloadedmodules because
+	-- core scripts require them; they aren't the game's and the lifter can't read their bytecode, so leave them out.
 	local coreRoots = {}
 	for _, n in ipairs({ "CorePackages", "CoreGui", "RobloxReplicatedStorage" }) do
 		local ok, svc = pcall(game.FindService, game, n)
@@ -1282,32 +1363,88 @@ local function runDump()
 		end
 		return false
 	end
-	for _, fn in ipairs({ X.getloadedmodules, X.getrunningscripts }) do
-		if fn then
-			local ok, list = pcall(fn)
-			if ok and type(list) == "table" then
-				for _, s in ipairs(list) do
-					if typeof(s) == "Instance" and not scriptSeen[s] and isClientScript(s) and not isCore(s) then
-						scriptSeen[s] = true
-						insert(scripts, s)
+	local function doScan()
+		roots = gatherRoots()
+		refs, refN, scripts = {}, 0, {}
+		local scriptSeen = {}
+		State.instTotal, State.instDone = 0, 0
+		local tree = FS.stream(out .. "/tree.txt")
+		local function scan(node, depth)
+			step()
+			local isFake = type(node) == "table"
+			if not isFake then
+				if CFG.SkipClasses[node.ClassName] or node == gui then return end
+				refN += 1
+				refs[node] = "RBX" .. refN
+				if isClientScript(node) and not scriptSeen[node] then scriptSeen[node] = true; insert(scripts, node) end
+			end
+			State.instTotal += 1
+			tree.w(string.rep("  ", depth) .. (isFake and node.name or node.Name) .. "  [" .. (isFake and node.class or node.ClassName) .. "]\n")
+			for _, c in ipairs(childrenOf(node)) do scan(c, depth + 1) end
+			State.phaseFrac = math.min(0.95, State.instTotal / 50000)
+			subLbl.Text = State.instTotal .. " instances found"
+		end
+		for _, r in ipairs(roots) do scan(r, 0) end
+		tree.close()
+		-- running / loaded scripts that live outside the dumped roots
+		for _, fn in ipairs({ X.getloadedmodules, X.getrunningscripts }) do
+			if fn then
+				local ok, list = pcall(fn)
+				if ok and type(list) == "table" then
+					for _, s in ipairs(list) do
+						if typeof(s) == "Instance" and not scriptSeen[s] and isClientScript(s) and not isCore(s) then
+							scriptSeen[s] = true
+							insert(scripts, s)
+						end
 					end
 				end
 			end
 		end
 	end
-	State.scriptTotal = #scripts
-	if game:GetService("Workspace").StreamingEnabled then
-		insert(notes, "StreamingEnabled is on: only parts streamed in around you were saved; walk around and dump again for more")
-	end
+	setPhase("scan", "walking the tree")
+	doScan()
+	local streaming = game:GetService("Workspace").StreamingEnabled
 
-	-- 3) scripts
-	local sources = {}
-	local scriptLog = {}
-	if CFG.DumpScripts then
+	-- 3) scripts. decompileScripts only takes the ones an earlier pass hasn't done, so the second pass after exploring
+	-- costs only what newly streamed in.
+	local sources, scriptLog, used = {}, {}, {}
+	local allScripts, allUnique = 0, 0
+	local function filePath(s)
+		local rel, cur = {}, s
+		while cur and cur ~= game do insert(rel, 1, safeName(cur.Name)); cur = cur.Parent end
+		if not cur then insert(rel, 1, "_nil") end
+		local path = concat(rel, "/")
+		local p2, n = path, 1
+		while used[p2] do n += 1; p2 = path .. "_" .. n end
+		used[p2] = true
+		return p2
+	end
+	local function saveGroup(g, src, how)
+		local first = g.list[1]
+		local firstPath = filePath(first)
+		local copies = #g.list > 1 and format("-- %d copies in the game (see _index.txt)\n", #g.list) or ""
+		FS.write(out .. "/scripts/" .. firstPath .. ".lua",
+			format("-- %s\n-- %s | decompiler: %s\n%s\n", fullName(first), first.ClassName, how, copies) .. src)
+		for i, s in ipairs(g.list) do
+			sources[s] = src
+			if i == 1 then
+				insert(scriptLog, format("%-8s %-12s %s", how, s.ClassName, fullName(s)))
+			else
+				if CFG.WriteClones then
+					FS.write(out .. "/scripts/" .. filePath(s) .. ".lua", format("-- %s\n-- copy of %s\n\n", fullName(s), firstPath) .. src)
+				end
+				insert(scriptLog, format("%-8s %-12s %s  = %s", "copy", s.ClassName, fullName(s), firstPath))
+			end
+			if i % 200 == 0 then task.wait() end
+		end
+	end
+	local function decompileScripts(list, phase)
+		local todo = {}
+		for _, s in ipairs(list) do if sources[s] == nil then insert(todo, s) end end
 		-- group copies first: games clone the same script into every model, so 40k scripts are often a few hundred unique ones
-		setPhase("scripts", "grouping " .. #scripts .. " scripts by bytecode")
+		setPhase(phase, "grouping " .. #todo .. " scripts by bytecode")
 		local groups, order = {}, {}
-		for i, s in ipairs(scripts) do
+		for i, s in ipairs(todo) do
 			step()
 			local key, bc = Dec.key(s)
 			key = key or s
@@ -1319,43 +1456,15 @@ local function runDump()
 			end
 			insert(g.list, s)
 			if i % 250 == 0 then
-				State.phaseFrac = 0.05 * i / #scripts
-				subLbl.Text = format("grouping %d / %d  (%d unique)", i, #scripts, #order)
+				State.phaseFrac = 0.05 * i / #todo
+				subLbl.Text = format("grouping %d / %d  (%d unique)", i, #todo, #order)
 			end
 		end
 		groups = nil
-		State.scriptTotal, State.clones = #order, #scripts - #order
-
-		local used = {}
-		local function filePath(s)
-			local rel, cur = {}, s
-			while cur and cur ~= game do insert(rel, 1, safeName(cur.Name)); cur = cur.Parent end
-			if not cur then insert(rel, 1, "_nil") end
-			local path = concat(rel, "/")
-			local p2, n = path, 1
-			while used[p2] do n += 1; p2 = path .. "_" .. n end
-			used[p2] = true
-			return p2
-		end
-		local function saveGroup(g, src, how)
-			local first = g.list[1]
-			local firstPath = filePath(first)
-			local copies = #g.list > 1 and format("-- %d copies in the game (see _index.txt)\n", #g.list) or ""
-			FS.write(out .. "/scripts/" .. firstPath .. ".lua",
-				format("-- %s\n-- %s | decompiler: %s\n%s\n", fullName(first), first.ClassName, how, copies) .. src)
-			for i, s in ipairs(g.list) do
-				sources[s] = src
-				if i == 1 then
-					insert(scriptLog, format("%-8s %-12s %s", how, s.ClassName, fullName(s)))
-				else
-					if CFG.WriteClones then
-						FS.write(out .. "/scripts/" .. filePath(s) .. ".lua", format("-- %s\n-- copy of %s\n\n", fullName(s), firstPath) .. src)
-					end
-					insert(scriptLog, format("%-8s %-12s %s  = %s", "copy", s.ClassName, fullName(s), firstPath))
-				end
-				if i % 200 == 0 then task.wait() end
-			end
-		end
+		local base = allUnique
+		allScripts += #todo
+		allUnique += #order
+		State.scriptTotal, State.clones, State.scriptDone = allUnique, allScripts - allUnique, base
 
 		-- several decompiles in flight at once: web-backed executor decompilers spend most of their time waiting
 		local nextIdx, doneN, alive = 0, 0, 0
@@ -1370,7 +1479,7 @@ local function runDump()
 				g.bytecode = nil
 				saveGroup(g, src, how)
 				doneN += 1
-				State.scriptDone = doneN
+				State.scriptDone = base + doneN
 				State.phaseFrac = 0.05 + 0.95 * doneN / math.max(1, #order)
 			end
 		end
@@ -1388,11 +1497,44 @@ local function runDump()
 			if State.cancel then error("cancelled", 0) end
 			local el = os.clock() - tStart
 			local eta = doneN > 0 and (el / doneN) * (#order - doneN) or nil
-			subLbl.Text = format("%d / %d unique (%d copies skipped)%s", doneN, #order, State.clones,
+			subLbl.Text = format("%d / %d unique (%d copies skipped)%s", doneN, #order, #todo - #order,
 				eta and format("  ~%s left", eta >= 60 and format("%dm%02ds", eta // 60, eta % 60) or format("%ds", eta)) or "")
 		end
-		FS.write(out .. "/scripts/_index.txt", format("-- %d scripts, %d unique, %d copies\n", #scripts, #order, State.clones)
+		FS.write(out .. "/scripts/_index.txt", format("-- %d scripts, %d unique, %d copies\n", allScripts, allUnique, allScripts - allUnique)
 			.. concat(scriptLog, "\n"))
+	end
+	if CFG.DumpScripts then decompileScripts(scripts, "scripts") end
+
+	-- 3b) explore pause: scripts are on disk, now you drive around so the map streams in, then press Continue
+	local explored = false
+	if CFG.PauseBeforeMap and CFG.SaveRbxlx then
+		explored = true
+		setPhase("explore", "drive around the map, then press Continue to map")
+		if streaming and CFG.KeepStreamedOut then Keep.start() end
+		local snap = Load.net
+		State.waiting = true
+		startBtn.Text, copyBtn.Text = "Continue to map", "Cancel"
+		note("scripts saved. explore the map, then press Continue to map", C.accent)
+		while State.waiting do
+			task.wait(0.25)
+			if State.cancel then error("cancelled", 0) end
+			subLbl.Text = format("+%s instances since the scripts%s", kfmt(math.max(0, Load.net - snap)),
+				Keep.on and format("  |  %s streamed-out pieces kept", kfmt(Keep.n)) or "")
+		end
+		startBtn.Text, copyBtn.Text = "Cancel", "Copy path"
+		note("")
+		Keep.stop() -- stop collecting so the scan and the write below see the same set
+		setPhase("rescan", "walking the tree again")
+		doScan()
+		Load.snapshotAt, Load.sinceSnapshot = Load.net, 0
+		if CFG.DumpScripts then decompileScripts(scripts, "newscripts") end
+	end
+	if streaming then
+		if explored and Keep.n > 0 then
+			insert(notes, format("StreamingEnabled: %d streamed-out pieces were kept and put back under their old parent (or _StreamedOut)", Keep.n))
+		elseif not explored then
+			insert(notes, "StreamingEnabled is on: only parts streamed in around you were saved; walk around and dump again for more")
+		end
 	end
 
 	-- 4) rbxlx
@@ -1483,7 +1625,7 @@ local function runDump()
 		"PlaceId:    " .. game.PlaceId, "GameId:     " .. game.GameId, "PlaceVer:   " .. game.PlaceVersion,
 		"JobId:      " .. game.JobId, "date:       " .. os.date("%Y-%m-%d %H:%M:%S"), "executor:   " .. exec,
 		"streaming:  " .. tostring(game:GetService("Workspace").StreamingEnabled), "",
-		"instances:  " .. State.instTotal, "scripts:    " .. #scripts .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
+		"instances:  " .. State.instTotal, "scripts:    " .. (CFG.DumpScripts and allScripts or #scripts) .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
 			State.scriptTotal, State.clones or 0, Dec.exec, Dec.lifted, Dec.failed),
 		"remotes:    " .. #list, "properties: " .. Ser.propsWritten, format("time:       %.1fs", State.t1 - State.t0), "",
 		"executor functions present:",
@@ -1526,11 +1668,14 @@ track(RunService.RenderStepped:Connect(function(dt)
 end))
 
 local function start()
+	if State.waiting then State.waiting = false return end -- "Continue to map"
 	if State.running then State.cancel = true return end
 	task.spawn(function()
 		note("")
 		local ok, res = xpcall(runDump, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
-		State.running = false
+		State.running, State.waiting = false, false
+		Keep.clear()
+		copyBtn.Text = "Copy path"
 		startBtn.Text = "Dump again"
 		if ok then
 			State.phase, State.phaseFrac = "done", 1
@@ -1555,6 +1700,7 @@ end
 track(startBtn.MouseButton1Click:Connect(start))
 track(spyBtn.MouseButton1Click:Connect(function() Spy.setOn(not Spy.on) end))
 track(copyBtn.MouseButton1Click:Connect(function()
+	if State.waiting then State.cancel = true return end -- it reads "Cancel" during the explore pause
 	local p = State.out or CFG.Folder
 	if X.setclipboard then pcall(X.setclipboard, p); note("copied: " .. p, C.good) else note(p) end
 end))
@@ -1576,6 +1722,7 @@ end)
 function RT.Destroy()
 	RT.alive = false
 	State.cancel = true
+	Keep.clear()
 	Spy.on = false -- the namecall hook stays installed (can't be removed safely) but goes inert
 	for _, c in ipairs(RT.conns) do pcall(function() c:Disconnect() end) end
 	pcall(function() gui:Destroy() end)
