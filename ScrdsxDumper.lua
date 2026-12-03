@@ -6,6 +6,7 @@
 	  * decompiles every client-visible script (executor decompile, falls back to the built-in Luau bytecode lifter)
 	  * saves the place as .rbxlx (properties from the live API dump), plus tree.txt, info.txt
 	  * after the scripts it pauses: drive around so the map streams in, press "Continue to map" (streamed-out parts are kept)
+	  * "Dump vehicles": only the vehicles (players' cars, templates in ReplicatedStorage, ...) as .rbxlx + one .rbxmx each
 	  * remote spy: logs outgoing FireServer/InvokeServer and incoming OnClientEvent, writes replay snippets
 
 	Config before loading (all optional):
@@ -47,6 +48,13 @@ local CFG = {
 		"StarterPack", "StarterPlayer", "Teams", "SoundService", "Chat", "TextChatService", "LocalizationService",
 	},
 	SkipClasses = { Player = true },
+	-- "Dump vehicles" button: saves only vehicles (every Model with a driver seat) to vehicles.rbxlx + one .rbxmx each
+	VehiclesOnly = false, -- make Start / AutoStart do the vehicles dump instead of the full one
+	VehicleSearch = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Lighting" }, -- + nil instances when IncludeNil
+	VehicleSeatNames = { DriveSeat = true, DriverSeat = true, Driver = true }, -- plain Seats with these names count too
+	VehicleMaxSeats = 2, -- a Model holding more driver seats than this is a container of cars, not one car
+	VehicleDedupe = false, -- true: keep one copy per (name, descendant count), e.g. 30 identical police cars -> 1
+	VehicleScripts = true, -- decompile the scripts inside the vehicles
 	ApiDumpUrl = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json",
 }
 for k, v in pairs(USER_CFG) do CFG[k] = v end
@@ -314,7 +322,7 @@ local phaseFill = make("Frame", { Parent = phaseBar, Size = UDim2.new(0, 0, 1, 0
 
 -- step row: where the dump is in the whole flow (STEP_OF maps every phase key to a step)
 local STEPS = { "Load", "Scan", "Scripts", "Explore", "Map", "Finish" }
-local STEP_OF = { wait = 1, scan = 2, scripts = 3, explore = 4, rescan = 5, newscripts = 5, rbxlx = 5, extra = 6, done = 7 }
+local STEP_OF = { wait = 1, scan = 2, vscan = 2, vwrite = 5, scripts = 3, explore = 4, rescan = 5, newscripts = 5, rbxlx = 5, extra = 6, done = 7 }
 local stepLbls = {}
 for i, name in ipairs(STEPS) do
 	stepLbls[i] = label({ Parent = body, Text = name, TextSize = 11, TextColor3 = C.muted, TextXAlignment = Enum.TextXAlignment.Center,
@@ -359,13 +367,14 @@ local function button(txt, x, w)
 	track(b.MouseLeave:Connect(function() b:SetAttribute("hover", false) end))
 	return b
 end
-local bw = math.floor((IW - 12) / 3)
+local bw = math.floor((IW - 18) / 4)
 local startBtn = button("Start dump", 0, bw)
-local spyBtn = button("Remote spy: off", bw + 6, bw)
-local copyBtn = button("Copy path", (bw + 6) * 2, IW - (bw + 6) * 2)
+local vehBtn = button("Dump vehicles", bw + 6, bw)
+local spyBtn = button("Remote spy: off", (bw + 6) * 2, bw)
+local copyBtn = button("Copy path", (bw + 6) * 3, IW - (bw + 6) * 3)
 -- the start button is the main action: filled while it starts or continues, red text while it cancels
 local function paintButtons()
-	for _, b in ipairs({ startBtn, spyBtn, copyBtn }) do
+	for _, b in ipairs({ startBtn, vehBtn, spyBtn, copyBtn }) do
 		local hover = b:GetAttribute("hover")
 		local primary = b == startBtn and b.Text ~= "Cancel"
 		local cancel = b.Text == "Cancel"
@@ -1295,7 +1304,9 @@ local PHASES = { { "wait", "Waiting for the game to load", 0.05 }, { "scan", "Sc
 	{ "scripts", "Decompiling scripts", 0.35 }, { "explore", "Scripts saved: explore the map", 0 },
 	{ "rescan", "Scanning instances again", 0.05 }, { "newscripts", "Decompiling newly loaded scripts", 0.05 },
 	{ "rbxlx", "Saving place (.rbxlx)", 0.40 }, { "extra", "Writing remotes + info", 0.05 } }
-local State = { running = false, phase = nil, phaseFrac = 0, pct = 0, t0 = nil, t1 = nil, out = nil, cancel = false,
+local VPHASES = { { "wait", "Waiting for the game to load", 0.05 }, { "vscan", "Finding vehicles", 0.10 },
+	{ "scripts", "Decompiling vehicle scripts", 0.35 }, { "vwrite", "Saving vehicles", 0.45 }, { "extra", "Writing remotes + info", 0.05 } }
+local State = { mode = "full", phases = PHASES, running = false, phase = nil, phaseFrac = 0, pct = 0, t0 = nil, t1 = nil, out = nil, cancel = false,
 	waiting = false, instTotal = 0, instDone = 0, scriptTotal = 0, scriptDone = 0 }
 
 ----------------------------------------------------------------------------------------------------
@@ -1387,14 +1398,134 @@ function Keep.orphans() -- kept pieces whose old parent is gone too
 	return out
 end
 
+----------------------------------------------------------------------------------------------------
+-- vehicle finder: the "Dump vehicles" button saves only the cars (players' cars in Workspace, the templates the game
+-- keeps in ReplicatedStorage, ...) instead of the whole map
+----------------------------------------------------------------------------------------------------
+local Veh = {}
+
+-- a real Model, not Workspace / WorldModel (those inherit from Model too)
+local function isPlainModel(i)
+	return typeof(i) == "Instance" and i:IsA("Model") and not i:IsA("WorldRoot")
+end
+
+local function isDriverSeat(d)
+	if d:IsA("VehicleSeat") then return true end
+	return d:IsA("Seat") and CFG.VehicleSeatNames[d.Name] == true
+end
+
+-- outermost Model above the seat that is still one vehicle: models are climbed until the parent is not a Model, but a
+-- Model holding more than VehicleMaxSeats driver seats is a container (parking lot, dealer row), so the climb stops below it
+local function vehicleRoot(seat, seatCount)
+	local root, cur = nil, seat.Parent
+	while isPlainModel(cur) do
+		if (seatCount[cur] or 0) > CFG.VehicleMaxSeats then break end
+		root = cur
+		cur = cur.Parent
+	end
+	return root
+end
+
+local function sourceName(inst)
+	local ok, full = pcall(inst.GetFullName, inst)
+	local top = ok and type(full) == "string" and full:match("^[^%.]+") or nil
+	if inst:IsDescendantOf(game) and top then return top end
+	return "_Nil"
+end
+
+-- returns { { model, source, seat, parts, descendants } ... } sorted by source then name
+function Veh.find(stepFn)
+	local searchRoots = {}
+	for _, s in ipairs(CFG.VehicleSearch) do
+		local ok, svc = pcall(game.FindService, game, s)
+		if ok and svc then insert(searchRoots, svc) end
+	end
+	local seats = {}
+	for _, root in ipairs(searchRoots) do
+		local ok, all = pcall(root.GetDescendants, root)
+		if ok then
+			for n, d in ipairs(all) do
+				if isDriverSeat(d) then insert(seats, d) end
+				if n % 2000 == 0 and stepFn then stepFn() end
+			end
+		end
+	end
+	if CFG.IncludeNil and X.getnilinstances then
+		local ok, list = pcall(X.getnilinstances)
+		if ok and type(list) == "table" then
+			for _, i in ipairs(list) do
+				if typeof(i) == "Instance" and i ~= gui then
+					if isDriverSeat(i) then insert(seats, i) end
+					local okd, all = pcall(i.GetDescendants, i)
+					if okd then for _, d in ipairs(all) do if isDriverSeat(d) then insert(seats, d) end end end
+				end
+				if stepFn then stepFn() end
+			end
+		end
+	end
+
+	-- driver seats under every model ancestor, so a container of several cars can be told apart from one car
+	local seatCount = {}
+	for _, s in ipairs(seats) do
+		local cur = s.Parent
+		while isPlainModel(cur) do
+			seatCount[cur] = (seatCount[cur] or 0) + 1
+			cur = cur.Parent
+		end
+	end
+
+	local found, seen, dedupe = {}, {}, {}
+	for _, s in ipairs(seats) do
+		local m = vehicleRoot(s, seatCount)
+		if m and not seen[m] then
+			seen[m] = true
+			local okd, desc = pcall(m.GetDescendants, m)
+			desc = okd and desc or {}
+			local parts = 0
+			for _, d in ipairs(desc) do if d:IsA("BasePart") then parts += 1 end end
+			local key = m.Name .. "#" .. #desc
+			if not (CFG.VehicleDedupe and dedupe[key]) then
+				dedupe[key] = true
+				insert(found, { model = m, source = sourceName(m), seat = s, parts = parts, descendants = #desc })
+			end
+		end
+		if stepFn then stepFn() end
+	end
+	table.sort(found, function(a, b)
+		if a.source ~= b.source then return a.source < b.source end
+		return a.model.Name < b.model.Name
+	end)
+	return found
+end
+
+-- a model's owner as games usually store it: an Owner/Player attribute or ObjectValue/StringValue, or the player whose
+-- character is sitting in the driver seat right now
+function Veh.owner(v)
+	local m = v.model
+	for _, key in ipairs({ "Owner", "owner", "OwnerName", "Player", "PlayerName", "UserId", "OwnerId" }) do
+		local ok, a = pcall(m.GetAttribute, m, key)
+		if ok and a ~= nil then return key .. "=" .. tostring(a) end
+		local val = m:FindFirstChild(key)
+		if val and val:IsA("ValueBase") then
+			local okv, x = pcall(idx, val, "Value")
+			if okv and x ~= nil then return key .. "=" .. (typeof(x) == "Instance" and x.Name or tostring(x)) end
+		end
+	end
+	local okO, occ = pcall(idx, v.seat, "Occupant")
+	if okO and occ and occ.Parent then
+		local plr = Players:GetPlayerFromCharacter(occ.Parent)
+		if plr then return "driver=" .. plr.Name end
+	end
+	return nil
+end
 local function setPhase(key, sub)
 	State.phase, State.phaseFrac = key, 0
-	for _, p in ipairs(PHASES) do if p[1] == key then phaseLbl.Text = p[2] end end
+	for _, p in ipairs(State.phases) do if p[1] == key then phaseLbl.Text = p[2] end end
 	subLbl.Text = sub or ""
 end
 local function overall()
 	local acc = 0
-	for _, p in ipairs(PHASES) do
+	for _, p in ipairs(State.phases) do
 		if p[1] == State.phase then return acc + p[3] * math.clamp(State.phaseFrac, 0, 1) end
 		acc += p[3]
 	end
@@ -1420,7 +1551,24 @@ local function isClientScript(inst)
 	return false
 end
 
+-- vehicles mode: Workspace > Vehicles > <where it was found> > the vehicle models (fake folders, real models)
+local function vehicleRoots()
+	local bySource, order = {}, {}
+	for _, v in ipairs(State.vehicles or {}) do
+		local f = bySource[v.source]
+		if not f then
+			f = { fake = true, class = "Folder", name = v.source, children = {} }
+			bySource[v.source] = f
+			insert(order, f)
+		end
+		insert(f.children, v.model)
+	end
+	local folder = { fake = true, class = "Folder", name = "Vehicles", children = order }
+	return { { fake = true, class = "Workspace", name = "Workspace", children = { folder } } }
+end
+
 local function gatherRoots()
+	if State.mode == "vehicles" then return vehicleRoots() end
 	local roots = {}
 	for _, s in ipairs(CFG.Services) do
 		local ok, svc = pcall(game.FindService, game, s)
@@ -1465,7 +1613,9 @@ local function childrenOf(node)
 	return k
 end
 
-local function runDump()
+local function runDump(mode)
+	local vehicles = mode == "vehicles"
+	State.mode, State.phases, State.vehicles = vehicles and "vehicles" or "full", vehicles and VPHASES or PHASES, nil
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
 	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
@@ -1476,7 +1626,8 @@ local function runDump()
 
 	local gameName = "Place"
 	pcall(function() gameName = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name end)
-	local out = format("%s/%s_%d_%s", CFG.Folder, safeName(gameName), game.PlaceId, os.date("%Y%m%d_%H%M%S"))
+	local out = format("%s/%s_%d_%s%s", CFG.Folder, safeName(gameName), game.PlaceId, os.date("%Y%m%d_%H%M%S"),
+		vehicles and "_vehicles" or "")
 	State.out = out
 	if not X.writefile then error("this executor has no writefile", 0) end
 	FS.folder(out)
@@ -1549,8 +1700,8 @@ local function runDump()
 		end
 		for _, r in ipairs(roots) do scan(r, 0) end
 		tree.close()
-		-- running / loaded scripts that live outside the dumped roots
-		for _, fn in ipairs({ X.getloadedmodules, X.getrunningscripts }) do
+		-- running / loaded scripts that live outside the dumped roots (not in vehicles mode: only the cars' own scripts)
+		for _, fn in ipairs(vehicles and {} or { X.getloadedmodules, X.getrunningscripts }) do
 			if fn then
 				local ok, list = pcall(fn)
 				if ok and type(list) == "table" then
@@ -1564,7 +1715,16 @@ local function runDump()
 			end
 		end
 	end
-	setPhase("scan", "walking the tree")
+	if vehicles then
+		setPhase("vscan", "looking for driver seats")
+		State.vehicles = Veh.find(step)
+		if #State.vehicles == 0 then
+			error("no vehicles found (no VehicleSeat / DriveSeat in " .. concat(CFG.VehicleSearch, ", ") .. "): get closer so they stream in", 0)
+		end
+		subLbl.Text = #State.vehicles .. " vehicles found"
+	else
+		setPhase("scan", "walking the tree")
+	end
 	doScan()
 	local streaming = game:GetService("Workspace").StreamingEnabled
 
@@ -1666,11 +1826,12 @@ local function runDump()
 		FS.write(out .. "/scripts/_index.txt", format("-- %d scripts, %d unique, %d copies\n", allScripts, allUnique, allScripts - allUnique)
 			.. concat(scriptLog, "\n"))
 	end
-	if CFG.DumpScripts then decompileScripts(scripts, "scripts") end
+	local wantScripts = CFG.DumpScripts and (not vehicles or CFG.VehicleScripts)
+	if wantScripts then decompileScripts(scripts, "scripts") end
 
 	-- 3b) explore pause: scripts are on disk, now you drive around so the map streams in, then press Continue
 	local explored = false
-	if CFG.PauseBeforeMap and CFG.SaveRbxlx then
+	if CFG.PauseBeforeMap and CFG.SaveRbxlx and not vehicles then
 		explored = true
 		setPhase("explore", "drive around the map, then press Continue to map")
 		if streaming and CFG.KeepStreamedOut then Keep.start() end
@@ -1692,7 +1853,9 @@ local function runDump()
 		Load.snapshotAt, Load.sinceSnapshot = Load.net, 0
 		if CFG.DumpScripts then decompileScripts(scripts, "newscripts") end
 	end
-	if streaming then
+	if streaming and vehicles then
+		insert(notes, "StreamingEnabled is on: only vehicles streamed in near you (and templates in ReplicatedStorage) were found")
+	elseif streaming then
 		if explored and Keep.n > 0 then
 			insert(notes, format("StreamingEnabled: %d streamed-out pieces were kept and put back under their old parent (or _StreamedOut)", Keep.n))
 		elseif not explored then
@@ -1700,16 +1863,18 @@ local function runDump()
 		end
 	end
 
-	-- 4) rbxlx
-	if CFG.SaveRbxlx then
-		setPhase("rbxlx", "downloading API dump")
+	-- 4) rbxlx (vehicles mode: vehicles.rbxlx with all of them + vehicles/<name>.rbxmx per vehicle for Insert from File)
+	if CFG.SaveRbxlx or vehicles then
+		setPhase(vehicles and "vwrite" or "rbxlx", "downloading API dump")
 		local ok, err = Ser.loadApi()
 		if not ok then
 			insert(notes, "rbxlx skipped: " .. err)
 		else
-			local f = FS.stream(out .. "/place.rbxlx")
-			f.w('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n')
+			local HEAD_XML = '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n'
+			local f = FS.stream(out .. (vehicles and "/vehicles.rbxlx" or "/place.rbxlx"))
+			f.w(HEAD_XML)
 			local fakeRef = 0
+			local writeTotal = vehicles and State.instTotal * 2 or State.instTotal -- vehicles are written twice
 			local function writeNode(node, parentCls)
 				step()
 				if type(node) ~= "table" and not Ser.parentOk(node.ClassName, parentCls) then
@@ -1745,12 +1910,30 @@ local function runDump()
 				for _, c in ipairs(childrenOf(node)) do writeNode(c, myCls) end
 				f.w("</Item>\n")
 				State.instDone += 1
-				State.phaseFrac = State.instDone / math.max(1, State.instTotal)
-				subLbl.Text = format("%d / %d instances", State.instDone, State.instTotal)
+				State.phaseFrac = State.instDone / math.max(1, writeTotal)
+				subLbl.Text = format("%d / %d instances", math.min(State.instDone, State.instTotal), State.instTotal)
 			end
 			for _, r in ipairs(roots) do writeNode(r, nil) end
 			f.w("</roblox>\n")
 			f.close()
+			if vehicles then
+				local names, list = {}, { format("-- %d vehicles  (file  |  path  |  driver seat  |  parts  |  owner)", #State.vehicles), "" }
+				for _, v in ipairs(State.vehicles) do
+					local base = safeName(v.model.Name)
+					local file, n = base, 1
+					while names[file:lower()] do n += 1; file = base .. "_" .. n end
+					names[file:lower()] = true
+					f = FS.stream(out .. "/vehicles/" .. file .. ".rbxmx")
+					f.w(HEAD_XML)
+					writeNode(v.model, "Workspace")
+					f.w("</roblox>\n")
+					f.close()
+					local owner = Veh.owner(v)
+					insert(list, format("%-28s %s  |  %s  |  %d parts%s", file .. ".rbxmx", fullName(v.model), v.seat.Name, v.parts,
+						owner and ("  |  " .. owner) or ""))
+				end
+				FS.write(out .. "/vehicles.txt", concat(list, "\n"))
+			end
 			local sk = {}
 			for t, n in pairs(Ser.skippedTypes) do insert(sk, t .. " x" .. n) end
 			if #sk > 0 then insert(notes, "property types not written: " .. concat(sk, ", ")) end
@@ -1796,7 +1979,7 @@ local function runDump()
 		"PlaceId:    " .. game.PlaceId, "GameId:     " .. game.GameId, "PlaceVer:   " .. game.PlaceVersion,
 		"JobId:      " .. game.JobId, "date:       " .. os.date("%Y-%m-%d %H:%M:%S"), "executor:   " .. exec,
 		"streaming:  " .. tostring(game:GetService("Workspace").StreamingEnabled), "",
-		"instances:  " .. State.instTotal, "scripts:    " .. (CFG.DumpScripts and allScripts or #scripts) .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
+		"instances:  " .. State.instTotal .. (vehicles and ("  (" .. #State.vehicles .. " vehicles, see vehicles.txt)") or ""), "scripts:    " .. (CFG.DumpScripts and allScripts or #scripts) .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
 			State.scriptTotal, State.clones or 0, Dec.exec, Dec.lifted, Dec.failed),
 		"remotes:    " .. #list, "properties: " .. Ser.propsWritten, format("time:       %.1fs", State.t1 - State.t0), "",
 		"executor functions present:",
@@ -1847,16 +2030,19 @@ track(RunService.RenderStepped:Connect(function(dt)
 	end
 end))
 
-local function start()
+local function start(mode)
 	if State.waiting then State.waiting = false return end -- "Continue to map"
 	if State.running then State.cancel = true return end
+	mode = mode or (CFG.VehiclesOnly and "vehicles" or "full")
 	task.spawn(function()
 		note("")
-		local ok, res = xpcall(runDump, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
+		pctLbl.TextColor3, barFill.BackgroundColor3 = C.accent, C.accent
+		local ok, res = xpcall(runDump, function(e) return tostring(e) .. "\n" .. debug.traceback() end, mode)
 		State.running, State.waiting = false, false
 		Keep.clear()
 		copyBtn.Text = "Copy path"
 		startBtn.Text = "Dump again"
+		vehBtn.Text = "Dump vehicles"
 		if ok then
 			State.phase, State.phaseFrac = "done", 1
 			phaseLbl.Text = "Done"
@@ -1877,7 +2063,12 @@ local function start()
 	end)
 end
 
-track(startBtn.MouseButton1Click:Connect(start))
+track(startBtn.MouseButton1Click:Connect(function() start() end))
+track(vehBtn.MouseButton1Click:Connect(function()
+	if State.running then return end -- Start / Cancel owns a running dump
+	vehBtn.Text = "Vehicles..."
+	start("vehicles")
+end))
 track(spyBtn.MouseButton1Click:Connect(function() Spy.setOn(not Spy.on) end))
 track(copyBtn.MouseButton1Click:Connect(function()
 	if State.waiting then State.cancel = true return end -- it reads "Cancel" during the explore pause
@@ -1921,5 +2112,5 @@ if CFG.CaptureRemotes then Spy.setOn(true) end
 if CFG.AutoStart then start() end
 
 -- reachable from other scripts / the console
-RT.Lifter, RT.Decompile, RT.Start, RT.Spy, RT.Config = Lifter, Dec.run, start, Spy, CFG
+RT.Lifter, RT.Decompile, RT.Start, RT.Spy, RT.Config, RT.Vehicles = Lifter, Dec.run, start, Spy, CFG, Veh
 return RT

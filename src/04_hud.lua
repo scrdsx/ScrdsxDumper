@@ -71,7 +71,7 @@ local phaseFill = make("Frame", { Parent = phaseBar, Size = UDim2.new(0, 0, 1, 0
 
 -- step row: where the dump is in the whole flow (STEP_OF maps every phase key to a step)
 local STEPS = { "Load", "Scan", "Scripts", "Explore", "Map", "Finish" }
-local STEP_OF = { wait = 1, scan = 2, scripts = 3, explore = 4, rescan = 5, newscripts = 5, rbxlx = 5, extra = 6, done = 7 }
+local STEP_OF = { wait = 1, scan = 2, vscan = 2, vwrite = 5, scripts = 3, explore = 4, rescan = 5, newscripts = 5, rbxlx = 5, extra = 6, done = 7 }
 local stepLbls = {}
 for i, name in ipairs(STEPS) do
 	stepLbls[i] = label({ Parent = body, Text = name, TextSize = 11, TextColor3 = C.muted, TextXAlignment = Enum.TextXAlignment.Center,
@@ -116,13 +116,14 @@ local function button(txt, x, w)
 	track(b.MouseLeave:Connect(function() b:SetAttribute("hover", false) end))
 	return b
 end
-local bw = math.floor((IW - 12) / 3)
+local bw = math.floor((IW - 18) / 4)
 local startBtn = button("Start dump", 0, bw)
-local spyBtn = button("Remote spy: off", bw + 6, bw)
-local copyBtn = button("Copy path", (bw + 6) * 2, IW - (bw + 6) * 2)
+local vehBtn = button("Dump vehicles", bw + 6, bw)
+local spyBtn = button("Remote spy: off", (bw + 6) * 2, bw)
+local copyBtn = button("Copy path", (bw + 6) * 3, IW - (bw + 6) * 3)
 -- the start button is the main action: filled while it starts or continues, red text while it cancels
 local function paintButtons()
-	for _, b in ipairs({ startBtn, spyBtn, copyBtn }) do
+	for _, b in ipairs({ startBtn, vehBtn, spyBtn, copyBtn }) do
 		local hover = b:GetAttribute("hover")
 		local primary = b == startBtn and b.Text ~= "Cancel"
 		local cancel = b.Text == "Cancel"

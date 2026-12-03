@@ -1,11 +1,11 @@
 local function setPhase(key, sub)
 	State.phase, State.phaseFrac = key, 0
-	for _, p in ipairs(PHASES) do if p[1] == key then phaseLbl.Text = p[2] end end
+	for _, p in ipairs(State.phases) do if p[1] == key then phaseLbl.Text = p[2] end end
 	subLbl.Text = sub or ""
 end
 local function overall()
 	local acc = 0
-	for _, p in ipairs(PHASES) do
+	for _, p in ipairs(State.phases) do
 		if p[1] == State.phase then return acc + p[3] * math.clamp(State.phaseFrac, 0, 1) end
 		acc += p[3]
 	end
@@ -31,7 +31,24 @@ local function isClientScript(inst)
 	return false
 end
 
+-- vehicles mode: Workspace > Vehicles > <where it was found> > the vehicle models (fake folders, real models)
+local function vehicleRoots()
+	local bySource, order = {}, {}
+	for _, v in ipairs(State.vehicles or {}) do
+		local f = bySource[v.source]
+		if not f then
+			f = { fake = true, class = "Folder", name = v.source, children = {} }
+			bySource[v.source] = f
+			insert(order, f)
+		end
+		insert(f.children, v.model)
+	end
+	local folder = { fake = true, class = "Folder", name = "Vehicles", children = order }
+	return { { fake = true, class = "Workspace", name = "Workspace", children = { folder } } }
+end
+
 local function gatherRoots()
+	if State.mode == "vehicles" then return vehicleRoots() end
 	local roots = {}
 	for _, s in ipairs(CFG.Services) do
 		local ok, svc = pcall(game.FindService, game, s)
@@ -76,7 +93,9 @@ local function childrenOf(node)
 	return k
 end
 
-local function runDump()
+local function runDump(mode)
+	local vehicles = mode == "vehicles"
+	State.mode, State.phases, State.vehicles = vehicles and "vehicles" or "full", vehicles and VPHASES or PHASES, nil
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
 	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
@@ -87,7 +106,8 @@ local function runDump()
 
 	local gameName = "Place"
 	pcall(function() gameName = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name end)
-	local out = format("%s/%s_%d_%s", CFG.Folder, safeName(gameName), game.PlaceId, os.date("%Y%m%d_%H%M%S"))
+	local out = format("%s/%s_%d_%s%s", CFG.Folder, safeName(gameName), game.PlaceId, os.date("%Y%m%d_%H%M%S"),
+		vehicles and "_vehicles" or "")
 	State.out = out
 	if not X.writefile then error("this executor has no writefile", 0) end
 	FS.folder(out)
@@ -160,8 +180,8 @@ local function runDump()
 		end
 		for _, r in ipairs(roots) do scan(r, 0) end
 		tree.close()
-		-- running / loaded scripts that live outside the dumped roots
-		for _, fn in ipairs({ X.getloadedmodules, X.getrunningscripts }) do
+		-- running / loaded scripts that live outside the dumped roots (not in vehicles mode: only the cars' own scripts)
+		for _, fn in ipairs(vehicles and {} or { X.getloadedmodules, X.getrunningscripts }) do
 			if fn then
 				local ok, list = pcall(fn)
 				if ok and type(list) == "table" then
@@ -175,7 +195,16 @@ local function runDump()
 			end
 		end
 	end
-	setPhase("scan", "walking the tree")
+	if vehicles then
+		setPhase("vscan", "looking for driver seats")
+		State.vehicles = Veh.find(step)
+		if #State.vehicles == 0 then
+			error("no vehicles found (no VehicleSeat / DriveSeat in " .. concat(CFG.VehicleSearch, ", ") .. "): get closer so they stream in", 0)
+		end
+		subLbl.Text = #State.vehicles .. " vehicles found"
+	else
+		setPhase("scan", "walking the tree")
+	end
 	doScan()
 	local streaming = game:GetService("Workspace").StreamingEnabled
 
@@ -277,11 +306,12 @@ local function runDump()
 		FS.write(out .. "/scripts/_index.txt", format("-- %d scripts, %d unique, %d copies\n", allScripts, allUnique, allScripts - allUnique)
 			.. concat(scriptLog, "\n"))
 	end
-	if CFG.DumpScripts then decompileScripts(scripts, "scripts") end
+	local wantScripts = CFG.DumpScripts and (not vehicles or CFG.VehicleScripts)
+	if wantScripts then decompileScripts(scripts, "scripts") end
 
 	-- 3b) explore pause: scripts are on disk, now you drive around so the map streams in, then press Continue
 	local explored = false
-	if CFG.PauseBeforeMap and CFG.SaveRbxlx then
+	if CFG.PauseBeforeMap and CFG.SaveRbxlx and not vehicles then
 		explored = true
 		setPhase("explore", "drive around the map, then press Continue to map")
 		if streaming and CFG.KeepStreamedOut then Keep.start() end
@@ -303,7 +333,9 @@ local function runDump()
 		Load.snapshotAt, Load.sinceSnapshot = Load.net, 0
 		if CFG.DumpScripts then decompileScripts(scripts, "newscripts") end
 	end
-	if streaming then
+	if streaming and vehicles then
+		insert(notes, "StreamingEnabled is on: only vehicles streamed in near you (and templates in ReplicatedStorage) were found")
+	elseif streaming then
 		if explored and Keep.n > 0 then
 			insert(notes, format("StreamingEnabled: %d streamed-out pieces were kept and put back under their old parent (or _StreamedOut)", Keep.n))
 		elseif not explored then
@@ -311,16 +343,18 @@ local function runDump()
 		end
 	end
 
-	-- 4) rbxlx
-	if CFG.SaveRbxlx then
-		setPhase("rbxlx", "downloading API dump")
+	-- 4) rbxlx (vehicles mode: vehicles.rbxlx with all of them + vehicles/<name>.rbxmx per vehicle for Insert from File)
+	if CFG.SaveRbxlx or vehicles then
+		setPhase(vehicles and "vwrite" or "rbxlx", "downloading API dump")
 		local ok, err = Ser.loadApi()
 		if not ok then
 			insert(notes, "rbxlx skipped: " .. err)
 		else
-			local f = FS.stream(out .. "/place.rbxlx")
-			f.w('<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n')
+			local HEAD_XML = '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">\n'
+			local f = FS.stream(out .. (vehicles and "/vehicles.rbxlx" or "/place.rbxlx"))
+			f.w(HEAD_XML)
 			local fakeRef = 0
+			local writeTotal = vehicles and State.instTotal * 2 or State.instTotal -- vehicles are written twice
 			local function writeNode(node, parentCls)
 				step()
 				if type(node) ~= "table" and not Ser.parentOk(node.ClassName, parentCls) then
@@ -356,12 +390,30 @@ local function runDump()
 				for _, c in ipairs(childrenOf(node)) do writeNode(c, myCls) end
 				f.w("</Item>\n")
 				State.instDone += 1
-				State.phaseFrac = State.instDone / math.max(1, State.instTotal)
-				subLbl.Text = format("%d / %d instances", State.instDone, State.instTotal)
+				State.phaseFrac = State.instDone / math.max(1, writeTotal)
+				subLbl.Text = format("%d / %d instances", math.min(State.instDone, State.instTotal), State.instTotal)
 			end
 			for _, r in ipairs(roots) do writeNode(r, nil) end
 			f.w("</roblox>\n")
 			f.close()
+			if vehicles then
+				local names, list = {}, { format("-- %d vehicles  (file  |  path  |  driver seat  |  parts  |  owner)", #State.vehicles), "" }
+				for _, v in ipairs(State.vehicles) do
+					local base = safeName(v.model.Name)
+					local file, n = base, 1
+					while names[file:lower()] do n += 1; file = base .. "_" .. n end
+					names[file:lower()] = true
+					f = FS.stream(out .. "/vehicles/" .. file .. ".rbxmx")
+					f.w(HEAD_XML)
+					writeNode(v.model, "Workspace")
+					f.w("</roblox>\n")
+					f.close()
+					local owner = Veh.owner(v)
+					insert(list, format("%-28s %s  |  %s  |  %d parts%s", file .. ".rbxmx", fullName(v.model), v.seat.Name, v.parts,
+						owner and ("  |  " .. owner) or ""))
+				end
+				FS.write(out .. "/vehicles.txt", concat(list, "\n"))
+			end
 			local sk = {}
 			for t, n in pairs(Ser.skippedTypes) do insert(sk, t .. " x" .. n) end
 			if #sk > 0 then insert(notes, "property types not written: " .. concat(sk, ", ")) end
@@ -407,7 +459,7 @@ local function runDump()
 		"PlaceId:    " .. game.PlaceId, "GameId:     " .. game.GameId, "PlaceVer:   " .. game.PlaceVersion,
 		"JobId:      " .. game.JobId, "date:       " .. os.date("%Y-%m-%d %H:%M:%S"), "executor:   " .. exec,
 		"streaming:  " .. tostring(game:GetService("Workspace").StreamingEnabled), "",
-		"instances:  " .. State.instTotal, "scripts:    " .. (CFG.DumpScripts and allScripts or #scripts) .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
+		"instances:  " .. State.instTotal .. (vehicles and ("  (" .. #State.vehicles .. " vehicles, see vehicles.txt)") or ""), "scripts:    " .. (CFG.DumpScripts and allScripts or #scripts) .. format(" (%d unique, %d copies | executor %d, lifter %d, failed %d)",
 			State.scriptTotal, State.clones or 0, Dec.exec, Dec.lifted, Dec.failed),
 		"remotes:    " .. #list, "properties: " .. Ser.propsWritten, format("time:       %.1fs", State.t1 - State.t0), "",
 		"executor functions present:",

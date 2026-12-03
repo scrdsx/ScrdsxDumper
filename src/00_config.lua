@@ -6,6 +6,7 @@
 	  * decompiles every client-visible script (executor decompile, falls back to the built-in Luau bytecode lifter)
 	  * saves the place as .rbxlx (properties from the live API dump), plus tree.txt, info.txt
 	  * after the scripts it pauses: drive around so the map streams in, press "Continue to map" (streamed-out parts are kept)
+	  * "Dump vehicles": only the vehicles (players' cars, templates in ReplicatedStorage, ...) as .rbxlx + one .rbxmx each
 	  * remote spy: logs outgoing FireServer/InvokeServer and incoming OnClientEvent, writes replay snippets
 
 	Config before loading (all optional):
@@ -47,6 +48,13 @@ local CFG = {
 		"StarterPack", "StarterPlayer", "Teams", "SoundService", "Chat", "TextChatService", "LocalizationService",
 	},
 	SkipClasses = { Player = true },
+	-- "Dump vehicles" button: saves only vehicles (every Model with a driver seat) to vehicles.rbxlx + one .rbxmx each
+	VehiclesOnly = false, -- make Start / AutoStart do the vehicles dump instead of the full one
+	VehicleSearch = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Lighting" }, -- + nil instances when IncludeNil
+	VehicleSeatNames = { DriveSeat = true, DriverSeat = true, Driver = true }, -- plain Seats with these names count too
+	VehicleMaxSeats = 2, -- a Model holding more driver seats than this is a container of cars, not one car
+	VehicleDedupe = false, -- true: keep one copy per (name, descendant count), e.g. 30 identical police cars -> 1
+	VehicleScripts = true, -- decompile the scripts inside the vehicles
 	ApiDumpUrl = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json",
 }
 for k, v in pairs(USER_CFG) do CFG[k] = v end

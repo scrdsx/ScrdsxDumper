@@ -29,6 +29,15 @@ Copies of the same script (same hash / bytecode) are grouped first and decompile
 the file it shares. `DecompileWorkers` (default 6) runs that many decompiles at once; set it to 1 if your executor's
 `decompile` breaks when calls overlap. `WriteClones = true` also writes a file per copy.
 
+**Dump vehicles:** the second button saves only the vehicles: every Model with a `VehicleSeat` (or a `Seat` named
+`DriveSeat`/`DriverSeat`/`Driver`) in Workspace, ReplicatedStorage, ReplicatedFirst, Lighting and nil instances, so
+players' cars and the templates the game keeps in storage. Output folder ends in `_vehicles`: `vehicles.rbxlx` (all of
+them under Workspace > Vehicles > where each was found), `vehicles/<name>.rbxmx` per vehicle (Studio: Insert from File),
+`vehicles.txt` (path, driver seat, part count, owner from an Owner/Player attribute or value, or who is driving), plus the
+decompiled scripts inside them. The climb from the seat goes up to the outermost Model, but stops below a Model holding more
+than `VehicleMaxSeats` driver seats (a parking lot / dealer row), so those split into separate cars. With StreamingEnabled
+only the cars streamed in around you exist on the client.
+
 **Remote spy:** on from load. Outgoing `FireServer`/`InvokeServer` via a `__namecall` hook (needs `hookmetamethod`),
 incoming `OnClientEvent` via connections. Live log also goes to `ScrdsxDumps/remote_log_live.txt`.
 
@@ -39,6 +48,8 @@ getgenv().ScrdsxDumper = {
 	AutoStart = false, SaveRbxlx = true, DumpScripts = true, Decompiler = "auto", -- "executor" / "lifter"
 	DecompileWorkers = 6, DecompileTimeout = 12, WriteClones = false,
 	SettleSeconds = 3, SettleRate = 20, MaxWait = 90, IncludeNil = true, CaptureRemotes = true,
+	VehiclesOnly = false, VehicleMaxSeats = 2, VehicleDedupe = false, VehicleScripts = true,
+	VehicleSearch = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Lighting" },
 	SpyIgnore = { MouseUpdate = true }, ApiDumpJson = nil, -- paste API-Dump.json here if HttpGet is blocked
 }
 ```
@@ -65,6 +76,7 @@ later ones), so keep the number prefixes in order.
 | `09_rbxlx_serializer` | API dump, property list, XML encoding per type |
 | `10_dump_state` | phases + shared dump state |
 | `11_streamed_out_keeper` | keeps parts StreamingEnabled unloads during the explore pause |
+| `11a_vehicles` | vehicle finder (driver seats -> vehicle root models), owner lookup |
 | `12_dump` | `runDump`: wait, scan, scripts, explore pause, rbxlx, remotes, info |
 | `13_hud_refresh_and_start` | per-frame HUD update, Start/Continue/Cancel, cleanup |
 

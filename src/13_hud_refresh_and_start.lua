@@ -38,16 +38,19 @@ track(RunService.RenderStepped:Connect(function(dt)
 	end
 end))
 
-local function start()
+local function start(mode)
 	if State.waiting then State.waiting = false return end -- "Continue to map"
 	if State.running then State.cancel = true return end
+	mode = mode or (CFG.VehiclesOnly and "vehicles" or "full")
 	task.spawn(function()
 		note("")
-		local ok, res = xpcall(runDump, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
+		pctLbl.TextColor3, barFill.BackgroundColor3 = C.accent, C.accent
+		local ok, res = xpcall(runDump, function(e) return tostring(e) .. "\n" .. debug.traceback() end, mode)
 		State.running, State.waiting = false, false
 		Keep.clear()
 		copyBtn.Text = "Copy path"
 		startBtn.Text = "Dump again"
+		vehBtn.Text = "Dump vehicles"
 		if ok then
 			State.phase, State.phaseFrac = "done", 1
 			phaseLbl.Text = "Done"
@@ -68,7 +71,12 @@ local function start()
 	end)
 end
 
-track(startBtn.MouseButton1Click:Connect(start))
+track(startBtn.MouseButton1Click:Connect(function() start() end))
+track(vehBtn.MouseButton1Click:Connect(function()
+	if State.running then return end -- Start / Cancel owns a running dump
+	vehBtn.Text = "Vehicles..."
+	start("vehicles")
+end))
 track(spyBtn.MouseButton1Click:Connect(function() Spy.setOn(not Spy.on) end))
 track(copyBtn.MouseButton1Click:Connect(function()
 	if State.waiting then State.cancel = true return end -- it reads "Cancel" during the explore pause
@@ -112,5 +120,5 @@ if CFG.CaptureRemotes then Spy.setOn(true) end
 if CFG.AutoStart then start() end
 
 -- reachable from other scripts / the console
-RT.Lifter, RT.Decompile, RT.Start, RT.Spy, RT.Config = Lifter, Dec.run, start, Spy, CFG
+RT.Lifter, RT.Decompile, RT.Start, RT.Spy, RT.Config, RT.Vehicles = Lifter, Dec.run, start, Spy, CFG, Veh
 return RT
