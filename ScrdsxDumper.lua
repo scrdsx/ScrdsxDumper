@@ -1261,13 +1261,36 @@ local function runDump()
 	end
 	for _, r in ipairs(roots) do scan(r, 0) end
 	tree.close()
-	-- running / loaded scripts that live outside the dumped roots
+	-- running / loaded scripts that live outside the dumped roots. Roblox's own engine scripts (CorePackages, CoreGui,
+	-- RobloxReplicatedStorage) show up here too because core scripts require them; they aren't the game's and the
+	-- lifter can't read their bytecode, so leave them out.
+	local coreRoots = {}
+	for _, n in ipairs({ "CorePackages", "CoreGui", "RobloxReplicatedStorage" }) do
+		local ok, svc = pcall(game.FindService, game, n)
+		if ok and svc then insert(coreRoots, svc) end
+	end
+	local function isCore(s)
+		for _, root in ipairs(coreRoots) do
+			local ok, under = pcall(s.IsDescendantOf, s, root)
+			if ok and under then return true end
+		end
+		-- fallback for when FindService won't hand the core service over
+		local ok, full = pcall(s.GetFullName, s)
+		if ok and type(full) == "string" then
+			local top = full:match("^[^%.]+")
+			return top == "CorePackages" or top == "CoreGui" or top == "RobloxReplicatedStorage"
+		end
+		return false
+	end
 	for _, fn in ipairs({ X.getloadedmodules, X.getrunningscripts }) do
 		if fn then
 			local ok, list = pcall(fn)
 			if ok and type(list) == "table" then
 				for _, s in ipairs(list) do
-					if typeof(s) == "Instance" and not scriptSeen[s] and isClientScript(s) then scriptSeen[s] = true; insert(scripts, s) end
+					if typeof(s) == "Instance" and not scriptSeen[s] and isClientScript(s) and not isCore(s) then
+						scriptSeen[s] = true
+						insert(scripts, s)
+					end
 				end
 			end
 		end
