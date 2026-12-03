@@ -976,6 +976,19 @@ function Ser.propsFor(cls)
 		end
 		cur = Ser.classes[cur].super
 	end
+	-- Studio refuses a file holding both a legacy ContentId prop (Texture, MeshId, TextureID, ColorMap...) and its new
+	-- Content-typed twin (TextureContent, MeshContent, ColorMapContent...) when they disagree, and the twin usually reads
+	-- back empty from an executor. Keep the legacy one only; Studio fills the twin from it on load.
+	local legacy = {}
+	for _, p in ipairs(list) do if p.type == "ContentId" then legacy[p.name] = true end end
+	local kept = {}
+	for _, p in ipairs(list) do
+		local base = p.type == "Content" and p.name:match("^(.-)Content$")
+		if not (base and base ~= "" and (legacy[base] or legacy[base .. "Id"] or legacy[base .. "ID"])) then
+			insert(kept, p)
+		end
+	end
+	list = kept
 	Ser.propCache[cls] = list
 	return list
 end
