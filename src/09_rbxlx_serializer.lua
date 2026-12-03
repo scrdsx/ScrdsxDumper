@@ -52,8 +52,9 @@ end
 -- writer leaves them out. parentCls is nil for the top level of the file.
 function Ser.parentOk(cls, parentCls)
 	local isA = Ser.isA
-	if cls == "Dragger" or cls == "AdvancedDragger" then return false end
-	if Ser.classes[cls] and Ser.classes[cls].service then return parentCls == nil end
+	if cls == "" or not Ser.classes[cls] then return false end -- nameless/unknown engine objects: Studio drops them anyway
+	if cls == "Dragger" or cls == "AdvancedDragger" or cls == "DataModel" then return false end
+	if Ser.classes[cls].service or cls:sub(-7) == "Service" then return parentCls == nil end
 	if isA(cls, "BaseWrap") then return isA(parentCls, "MeshPart") end -- WrapLayer, WrapTarget, WrapDeformer
 	if cls == "Bone" then return parentCls == nil or isA(parentCls, "BasePart") or isA(parentCls, "Bone") end
 	if cls == "Animator" then return isA(parentCls, "Humanoid") or isA(parentCls, "AnimationController") end

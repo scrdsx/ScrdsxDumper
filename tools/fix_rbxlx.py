@@ -3,7 +3,8 @@
 Removes objects sitting where Studio refuses to load them (the same rules as Ser.parentOk in
 src/09_rbxlx_serializer.lua), together with everything under them:
   WrapLayer / WrapTarget / WrapDeformer not in a MeshPart, Bone not in a part or Bone, Animator not in a Humanoid or
-  AnimationController, AdPortal not in a Part, Terrain not in Workspace, services below the top level, Dragger.
+  AnimationController, AdPortal not in a Part, Terrain not in Workspace, services below the top level, Dragger, and
+  objects with an empty class name.
 
     python tools/fix_rbxlx.py "<dump folder>/place.rbxlx"      -> writes place.fixed.rbxlx next to it
 
@@ -30,9 +31,9 @@ SERVICES = {
 
 
 def parent_ok(cls: str, parent: str | None) -> bool:
-    if cls in ("Dragger", "AdvancedDragger"):
-        return False
-    if cls in SERVICES:
+    if cls == "" or cls in ("Dragger", "AdvancedDragger", "DataModel"):  # DataModel: a second copy of the whole game
+        return False  # nameless engine objects load as nothing anyway
+    if cls in SERVICES or cls.endswith("Service"):
         return parent is None
     if cls in BASEWRAP:
         return parent == "MeshPart"
@@ -47,7 +48,7 @@ def parent_ok(cls: str, parent: str | None) -> bool:
     return True
 
 
-TOKEN = re.compile(r'<Item class="([^"]+)"|</Item>')
+TOKEN = re.compile(r'<Item class="([^"]*)"|</Item>')  # class can be empty: nameless engine objects
 
 
 def fix(text: str) -> tuple[str, Counter]:

@@ -51,7 +51,9 @@ local function gatherRoots()
 			local keep, seen = {}, {}
 			for _, i in ipairs(list) do
 				if typeof(i) == "Instance" and not seen[i] and i ~= gui and not CFG.SkipClasses[i.ClassName]
-					and not Keep.clones[i] and not Keep.of[i] then -- kept streamed-out pieces are placed back below
+					and not Keep.clones[i] and not Keep.of[i] -- kept streamed-out pieces are placed back below
+					and i ~= game and i.ClassName ~= "DataModel" and i.ClassName ~= "" then -- game has no parent either: it
+					-- used to come back here and the whole game got written a second time inside _NilInstances
 					seen[i] = true
 					insert(keep, i)
 				end

@@ -1028,8 +1028,9 @@ end
 -- writer leaves them out. parentCls is nil for the top level of the file.
 function Ser.parentOk(cls, parentCls)
 	local isA = Ser.isA
-	if cls == "Dragger" or cls == "AdvancedDragger" then return false end
-	if Ser.classes[cls] and Ser.classes[cls].service then return parentCls == nil end
+	if cls == "" or not Ser.classes[cls] then return false end -- nameless/unknown engine objects: Studio drops them anyway
+	if cls == "Dragger" or cls == "AdvancedDragger" or cls == "DataModel" then return false end
+	if Ser.classes[cls].service or cls:sub(-7) == "Service" then return parentCls == nil end
 	if isA(cls, "BaseWrap") then return isA(parentCls, "MeshPart") end -- WrapLayer, WrapTarget, WrapDeformer
 	if cls == "Bone" then return parentCls == nil or isA(parentCls, "BasePart") or isA(parentCls, "Bone") end
 	if cls == "Animator" then return isA(parentCls, "Humanoid") or isA(parentCls, "AnimationController") end
@@ -1352,7 +1353,9 @@ local function gatherRoots()
 			local keep, seen = {}, {}
 			for _, i in ipairs(list) do
 				if typeof(i) == "Instance" and not seen[i] and i ~= gui and not CFG.SkipClasses[i.ClassName]
-					and not Keep.clones[i] and not Keep.of[i] then -- kept streamed-out pieces are placed back below
+					and not Keep.clones[i] and not Keep.of[i] -- kept streamed-out pieces are placed back below
+					and i ~= game and i.ClassName ~= "DataModel" and i.ClassName ~= "" then -- game has no parent either: it
+					-- used to come back here and the whole game got written a second time inside _NilInstances
 					seen[i] = true
 					insert(keep, i)
 				end
