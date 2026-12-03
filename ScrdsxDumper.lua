@@ -1867,6 +1867,24 @@ local function runDump(mode)
 	if CFG.SaveRbxlx or vehicles then
 		setPhase(vehicles and "vwrite" or "rbxlx", "downloading API dump")
 		local ok, err = Ser.loadApi()
+		-- vehicles mode: every part's CFrame is read in ONE frame up front. The writer yields between parts, so reading
+		-- live would take the body from one frame and the wheels a few frames later: a car driving at 30 studs/s comes
+		-- out torn apart (wheels off the axles, panels shifted). Velocities are written as zero so it doesn't fly off.
+		local cfSnap
+		if vehicles then
+			cfSnap = {}
+			for _, v in ipairs(State.vehicles) do
+				local okd, desc = pcall(v.model.GetDescendants, v.model)
+				if okd then
+					for _, d in ipairs(desc) do
+						if d:IsA("BasePart") then
+							local okc, cf = pcall(idx, d, "CFrame")
+							if okc then cfSnap[d] = cf end
+						end
+					end
+				end
+			end
+		end
 		if not ok then
 			insert(notes, "rbxlx skipped: " .. err)
 		else
@@ -1898,7 +1916,15 @@ local function runDump(mode)
 						elseif prop.name == "Source" then
 							x = tag("ProtectedString", "Source", isClientScript(node) and "" or "-- server script: source never reaches the client")
 						else
-							local okr, v = Ser.read(node, prop)
+							local okr, v
+							local snap = cfSnap and cfSnap[node]
+							if snap and prop.name == "CFrame" then
+								okr, v = true, snap
+							elseif cfSnap and (prop.name == "Velocity" or prop.name == "RotVelocity") and cfSnap[node] then
+								okr, v = true, Vector3.zero
+							else
+								okr, v = Ser.read(node, prop)
+							end
 							if okr then x = Ser.encode(prop, v, refs) end
 						end
 						if x then parts[#parts + 1] = x; Ser.propsWritten += 1 end
