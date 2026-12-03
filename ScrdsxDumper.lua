@@ -275,69 +275,108 @@ do
 	end
 end
 
-local W, H = 440, 236
+-- layout: every value has its own label with a fixed column, so long numbers truncate inside their own box instead
+-- of running into the next one (executor fonts render wider than Studio's)
+local W, H, HEAD = 500, 306, 46
+local IW = W - 24 -- inner width
 local main = make("Frame", { Parent = gui, Size = UDim2.fromOffset(W, H), Position = UDim2.new(0, 24, 0.5, -H / 2),
 	BackgroundColor3 = C.bg, BorderSizePixel = 0 }, { corner(10), make("UIStroke", { Color = C.line, Thickness = 1 }) })
-local header = make("Frame", { Parent = main, Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 })
-make("Frame", { Parent = main, Size = UDim2.new(0, 3, 0, 16), Position = UDim2.fromOffset(12, 9), BackgroundColor3 = C.accent,
+local header = make("Frame", { Parent = main, Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1 })
+make("Frame", { Parent = header, Size = UDim2.fromOffset(3, 22), Position = UDim2.fromOffset(12, 12), BackgroundColor3 = C.accent,
 	BorderSizePixel = 0 }, { corner(2) })
-label({ Parent = header, Text = "SCRDSX DUMPER", Font = Enum.Font.GothamBold, TextSize = 13, Position = UDim2.fromOffset(22, 0),
-	Size = UDim2.new(0, 140, 1, 0) })
-local placeLbl = label({ Parent = header, Text = "", TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(140, 0),
-	Size = UDim2.new(1, -210, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd })
+label({ Parent = header, Text = "SCRDSX DUMPER", Font = Enum.Font.GothamBold, TextSize = 13, Position = UDim2.fromOffset(22, 10),
+	Size = UDim2.new(1, -90, 0, 14) })
+local placeLbl = label({ Parent = header, Text = "", TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(22, 25),
+	Size = UDim2.new(1, -90, 0, 12), TextTruncate = Enum.TextTruncate.AtEnd })
 local function headerBtn(txt, x)
-	return make("TextButton", { Parent = header, Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.muted,
-		BackgroundTransparency = 1, Size = UDim2.fromOffset(26, 34), Position = UDim2.new(1, x, 0, 0), AutoButtonColor = false })
+	return make("TextButton", { Parent = header, Text = txt, Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = C.muted,
+		BackgroundTransparency = 1, Size = UDim2.fromOffset(28, HEAD), Position = UDim2.new(1, x, 0, 0), AutoButtonColor = false })
 end
-local minBtn = headerBtn("–", -58)
-local closeBtn = headerBtn("×", -32)
+local minBtn = headerBtn("–", -62)
+local closeBtn = headerBtn("×", -34)
+make("Frame", { Parent = main, Size = UDim2.new(1, 0, 0, 1), Position = UDim2.fromOffset(0, HEAD), BackgroundColor3 = C.line,
+	BorderSizePixel = 0 })
 
-local body = make("Frame", { Parent = main, Size = UDim2.new(1, -24, 1, -42), Position = UDim2.fromOffset(12, 36), BackgroundTransparency = 1 })
-local phaseLbl = label({ Parent = body, Text = "Idle", TextSize = 13, Size = UDim2.new(1, -80, 0, 18) })
-local subLbl = label({ Parent = body, Text = "press Start to dump", TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(0, 18),
-	Size = UDim2.new(1, -80, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd })
-local pctLbl = label({ Parent = body, Text = "0%", Font = Enum.Font.GothamBold, TextSize = 26, Size = UDim2.new(0, 80, 0, 32),
-	Position = UDim2.new(1, -80, 0, 0), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.accent })
-local barBg = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 8), Position = UDim2.fromOffset(0, 40), BackgroundColor3 = C.panel,
-	BorderSizePixel = 0 }, { corner(4) })
-local barFill = make("Frame", { Parent = barBg, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.accent, BorderSizePixel = 0 }, { corner(4) })
+local body = make("Frame", { Parent = main, Size = UDim2.new(1, -24, 1, -(HEAD + 12)), Position = UDim2.fromOffset(12, HEAD + 10),
+	BackgroundTransparency = 1 })
+local phaseLbl = label({ Parent = body, Text = "Idle", TextSize = 14, Size = UDim2.new(1, -96, 0, 18),
+	TextTruncate = Enum.TextTruncate.AtEnd })
+local subLbl = label({ Parent = body, Text = "press Start dump", TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(0, 20),
+	Size = UDim2.new(1, -96, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd })
+local pctLbl = label({ Parent = body, Text = "0%", Font = Enum.Font.GothamBold, TextSize = 28, Size = UDim2.fromOffset(92, 34),
+	Position = UDim2.new(1, -92, 0, 0), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.accent })
+local barBg = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 6), Position = UDim2.fromOffset(0, 42), BackgroundColor3 = C.panel,
+	BorderSizePixel = 0 }, { corner(3) })
+local barFill = make("Frame", { Parent = barBg, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.accent, BorderSizePixel = 0 }, { corner(3) })
 local phaseBar = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 2), Position = UDim2.fromOffset(0, 51), BackgroundColor3 = C.panel,
 	BorderSizePixel = 0 })
 local phaseFill = make("Frame", { Parent = phaseBar, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.muted, BorderSizePixel = 0 })
 
-local stats = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 84), Position = UDim2.fromOffset(0, 60), BackgroundColor3 = C.panel,
+-- step row: where the dump is in the whole flow (STEP_OF maps every phase key to a step)
+local STEPS = { "Load", "Scan", "Scripts", "Explore", "Map", "Finish" }
+local STEP_OF = { wait = 1, scan = 2, scripts = 3, explore = 4, rescan = 5, newscripts = 5, rbxlx = 5, extra = 6, done = 7 }
+local stepLbls = {}
+for i, name in ipairs(STEPS) do
+	stepLbls[i] = label({ Parent = body, Text = name, TextSize = 11, TextColor3 = C.muted, TextXAlignment = Enum.TextXAlignment.Center,
+		Position = UDim2.new((i - 1) / #STEPS, 0, 0, 58), Size = UDim2.new(1 / #STEPS, 0, 0, 14) })
+end
+local function paintSteps(phase)
+	local cur = STEP_OF[phase] or 0
+	for i, l in ipairs(stepLbls) do
+		l.Font = i == cur and Enum.Font.GothamBold or Enum.Font.GothamMedium
+		l.TextColor3 = i == cur and C.accent or (i < cur and C.good or C.muted)
+		l.TextTransparency = i > cur and 0.35 or 0
+	end
+end
+paintSteps(nil)
+
+local stats = make("Frame", { Parent = body, Size = UDim2.new(1, 0, 0, 90), Position = UDim2.fromOffset(0, 80), BackgroundColor3 = C.panel,
 	BorderSizePixel = 0 }, { corner(6) })
 local statLbls = {}
--- one rich-text label per stat (title + value in the same label), so a bigger text size can never overlap them
+local COL = IW / 2
 local function statRow(key, title, col, row)
-	local half = (W - 24) / 2
-	local l = label({ Parent = stats, Text = "", RichText = true, TextSize = 11, Position = UDim2.fromOffset(col == 1 and 10 or half + 4, 6 + row * 19),
-		Size = UDim2.fromOffset(half - 14, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+	local x, y = (col - 1) * COL + 12, 8 + row * 19
+	label({ Parent = stats, Text = title, TextSize = 11, TextColor3 = C.muted, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(62, 16) })
+	local v = label({ Parent = stats, Text = "-", TextSize = 12, Position = UDim2.fromOffset(x + 66, y), Size = UDim2.fromOffset(COL - 66 - 18, 16),
+		TextTruncate = Enum.TextTruncate.AtEnd })
 	statLbls[key] = { set = function(value, color)
-		l.Text = '<font color="#8A90A0">' .. title .. "</font>  " .. value
-		l.TextColor3 = color or C.text
+		v.Text = value
+		v.TextColor3 = color or C.text
 	end }
-	statLbls[key].set("-")
 end
 statRow("inst", "Instances", 1, 0) statRow("saved", "Saved", 2, 0)
 statRow("scripts", "Scripts", 1, 1) statRow("remotes", "Remotes", 2, 1)
-statRow("load", "Loading", 1, 2) statRow("time", "Elapsed", 2, 2)
-statRow("decomp", "Decomp", 1, 3) statRow("props", "Props", 2, 3)
+statRow("decomp", "Decomp", 1, 2) statRow("props", "Props", 2, 2)
+statRow("load", "Loading", 1, 3) statRow("time", "Elapsed", 2, 3)
 
 local function button(txt, x, w)
 	local b = make("TextButton", { Parent = body, Text = txt, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = C.text,
-		BackgroundColor3 = C.panel, Size = UDim2.fromOffset(w, 26), Position = UDim2.fromOffset(x, 152), AutoButtonColor = false,
-		BorderSizePixel = 0 }, { corner(6), make("UIStroke", { Color = C.line, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }) })
-	track(b.MouseEnter:Connect(function() b.BackgroundColor3 = C.line end))
-	track(b.MouseLeave:Connect(function() b.BackgroundColor3 = C.panel end))
+		BackgroundColor3 = C.panel, Size = UDim2.fromOffset(w, 30), Position = UDim2.fromOffset(x, 180), AutoButtonColor = false,
+		BorderSizePixel = 0, TextTruncate = Enum.TextTruncate.AtEnd }, { corner(6), make("UIStroke", { Color = C.line,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border }) })
+	b:SetAttribute("hover", false)
+	track(b.MouseEnter:Connect(function() b:SetAttribute("hover", true) end))
+	track(b.MouseLeave:Connect(function() b:SetAttribute("hover", false) end))
 	return b
 end
-local bw = math.floor((W - 24 - 12) / 3)
+local bw = math.floor((IW - 12) / 3)
 local startBtn = button("Start dump", 0, bw)
 local spyBtn = button("Remote spy: off", bw + 6, bw)
-local copyBtn = button("Copy path", (bw + 6) * 2, bw)
-local noteLbl = label({ Parent = body, Text = "", TextColor3 = C.muted, TextSize = 10, Position = UDim2.fromOffset(0, 182),
-	Size = UDim2.new(1, 0, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd })
+local copyBtn = button("Copy path", (bw + 6) * 2, IW - (bw + 6) * 2)
+-- the start button is the main action: filled while it starts or continues, red text while it cancels
+local function paintButtons()
+	for _, b in ipairs({ startBtn, spyBtn, copyBtn }) do
+		local hover = b:GetAttribute("hover")
+		local primary = b == startBtn and b.Text ~= "Cancel"
+		local cancel = b.Text == "Cancel"
+		b.BackgroundColor3 = primary and (hover and C.text or C.accent) or (hover and C.line or C.panel)
+		if primary then b.TextColor3 = C.bg elseif cancel then b.TextColor3 = C.bad
+		elseif b ~= spyBtn then b.TextColor3 = C.text end
+		b.Font = primary and Enum.Font.GothamBold or Enum.Font.GothamMedium
+	end
+end
+local noteLbl = label({ Parent = body, Text = "", TextColor3 = C.muted, TextSize = 11, Position = UDim2.fromOffset(0, 216),
+	Size = UDim2.new(1, 0, 0, 28), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd })
 
 -- drag + toggle
 do
@@ -360,7 +399,7 @@ do
 	track(minBtn.MouseButton1Click:Connect(function()
 		collapsed = not collapsed
 		body.Visible = not collapsed
-		main.Size = UDim2.fromOffset(W, collapsed and 34 or H)
+		main.Size = UDim2.fromOffset(W, collapsed and HEAD or H)
 	end))
 	track(UIS.InputBegan:Connect(function(i, gp)
 		if not gp and i.KeyCode == CFG.ToggleKey then main.Visible = not main.Visible end
@@ -1655,21 +1694,30 @@ track(RunService.RenderStepped:Connect(function(dt)
 	phaseFill.Size = UDim2.new(math.clamp(State.phaseFrac or 0, 0, 1), 0, 1, 0)
 	pctLbl.Text = math.floor(target * 100 + 0.5) .. "%"
 
-	statLbls.inst.set(State.instTotal > 0 and (kfmt(State.instDone) .. " / " .. kfmt(State.instTotal)) or "-")
-	statLbls.saved.set(fmtBytes(FS.written))
-	statLbls.scripts.set(State.scriptTotal > 0 and format("%s / %s%s", kfmt(State.scriptDone), kfmt(State.scriptTotal),
-		(State.clones or 0) > 0 and (" (+" .. kfmt(State.clones) .. " copies)") or "") or "-")
-	statLbls.remotes.set(format("%d  (%s out / %s in)", Spy.count, kfmt(Spy.outN), kfmt(Spy.inN)))
-	statLbls.decomp.set(format("exec %d  lift %d  fail %d", Dec.exec, Dec.lifted, Dec.failed))
-	statLbls.props.set(kfmt(Ser.propsWritten))
-	local t0 = State.t0
-	statLbls.time.set(t0 and format("%.1fs", (State.t1 or os.clock()) - t0) or "-")
+	paintSteps(State.phase)
+	paintButtons()
 
-	local busy = Load.busy()
+	statLbls.inst.set(State.instTotal == 0 and "-" or State.instDone == 0 and kfmt(State.instTotal)
+		or (kfmt(State.instDone) .. " / " .. kfmt(State.instTotal)))
+	statLbls.saved.set(fmtBytes(FS.written))
+	local copies = State.clones or 0
+	statLbls.scripts.set(State.scriptTotal == 0 and "-" or format("%s / %s%s", kfmt(State.scriptDone), kfmt(State.scriptTotal),
+		copies > 0 and ("  · " .. kfmt(State.scriptTotal + copies) .. " total") or ""))
+	statLbls.remotes.set(format("%d  (%s out, %s in)", Spy.count, kfmt(Spy.outN), kfmt(Spy.inN)))
+	local dec = {}
+	if Dec.exec > 0 then insert(dec, "exec " .. kfmt(Dec.exec)) end
+	if Dec.lifted > 0 then insert(dec, "lift " .. kfmt(Dec.lifted)) end
+	if Dec.failed > 0 then insert(dec, "fail " .. kfmt(Dec.failed)) end
+	statLbls.decomp.set(#dec > 0 and concat(dec, " · ") or "-", Dec.failed > 0 and C.warn or nil)
+	statLbls.props.set(Ser.propsWritten > 0 and kfmt(Ser.propsWritten) or "-")
+	local t0 = State.t0
+	local el = t0 and (State.t1 or os.clock()) - t0
+	statLbls.time.set(not el and "-" or el >= 60 and format("%dm %02ds", math.floor(el / 60), math.floor(el % 60)) or format("%.1fs", el))
+
 	if Load.sinceSnapshot and Load.sinceSnapshot > 25 then
-		statLbls.load.set(format("+%s new since dump", kfmt(Load.sinceSnapshot)), C.warn)
-	elseif busy then
-		statLbls.load.set(format("+%d/s, %d queued", Load.rate, Load.queue), C.warn)
+		statLbls.load.set(format("+%s since scan", kfmt(Load.sinceSnapshot)), C.warn)
+	elseif Load.busy() then
+		statLbls.load.set(format("+%d/s · %d queued", math.floor(Load.rate), Load.queue), C.warn)
 	else
 		statLbls.load.set("settled", C.good)
 	end
@@ -1688,7 +1736,7 @@ local function start()
 		if ok then
 			State.phase, State.phaseFrac = "done", 1
 			phaseLbl.Text = "Done"
-			subLbl.Text = State.out
+			subLbl.Text = State.out:match("[^/]+$") or State.out
 			pctLbl.TextColor3 = C.good
 			barFill.BackgroundColor3 = C.good
 			note(#res > 0 and res[1] or "saved to workspace/" .. State.out, #res > 0 and C.warn or C.good)

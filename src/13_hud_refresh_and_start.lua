@@ -9,21 +9,30 @@ track(RunService.RenderStepped:Connect(function(dt)
 	phaseFill.Size = UDim2.new(math.clamp(State.phaseFrac or 0, 0, 1), 0, 1, 0)
 	pctLbl.Text = math.floor(target * 100 + 0.5) .. "%"
 
-	statLbls.inst.set(State.instTotal > 0 and (kfmt(State.instDone) .. " / " .. kfmt(State.instTotal)) or "-")
-	statLbls.saved.set(fmtBytes(FS.written))
-	statLbls.scripts.set(State.scriptTotal > 0 and format("%s / %s%s", kfmt(State.scriptDone), kfmt(State.scriptTotal),
-		(State.clones or 0) > 0 and (" (+" .. kfmt(State.clones) .. " copies)") or "") or "-")
-	statLbls.remotes.set(format("%d  (%s out / %s in)", Spy.count, kfmt(Spy.outN), kfmt(Spy.inN)))
-	statLbls.decomp.set(format("exec %d  lift %d  fail %d", Dec.exec, Dec.lifted, Dec.failed))
-	statLbls.props.set(kfmt(Ser.propsWritten))
-	local t0 = State.t0
-	statLbls.time.set(t0 and format("%.1fs", (State.t1 or os.clock()) - t0) or "-")
+	paintSteps(State.phase)
+	paintButtons()
 
-	local busy = Load.busy()
+	statLbls.inst.set(State.instTotal == 0 and "-" or State.instDone == 0 and kfmt(State.instTotal)
+		or (kfmt(State.instDone) .. " / " .. kfmt(State.instTotal)))
+	statLbls.saved.set(fmtBytes(FS.written))
+	local copies = State.clones or 0
+	statLbls.scripts.set(State.scriptTotal == 0 and "-" or format("%s / %s%s", kfmt(State.scriptDone), kfmt(State.scriptTotal),
+		copies > 0 and ("  · " .. kfmt(State.scriptTotal + copies) .. " total") or ""))
+	statLbls.remotes.set(format("%d  (%s out, %s in)", Spy.count, kfmt(Spy.outN), kfmt(Spy.inN)))
+	local dec = {}
+	if Dec.exec > 0 then insert(dec, "exec " .. kfmt(Dec.exec)) end
+	if Dec.lifted > 0 then insert(dec, "lift " .. kfmt(Dec.lifted)) end
+	if Dec.failed > 0 then insert(dec, "fail " .. kfmt(Dec.failed)) end
+	statLbls.decomp.set(#dec > 0 and concat(dec, " · ") or "-", Dec.failed > 0 and C.warn or nil)
+	statLbls.props.set(Ser.propsWritten > 0 and kfmt(Ser.propsWritten) or "-")
+	local t0 = State.t0
+	local el = t0 and (State.t1 or os.clock()) - t0
+	statLbls.time.set(not el and "-" or el >= 60 and format("%dm %02ds", math.floor(el / 60), math.floor(el % 60)) or format("%.1fs", el))
+
 	if Load.sinceSnapshot and Load.sinceSnapshot > 25 then
-		statLbls.load.set(format("+%s new since dump", kfmt(Load.sinceSnapshot)), C.warn)
-	elseif busy then
-		statLbls.load.set(format("+%d/s, %d queued", Load.rate, Load.queue), C.warn)
+		statLbls.load.set(format("+%s since scan", kfmt(Load.sinceSnapshot)), C.warn)
+	elseif Load.busy() then
+		statLbls.load.set(format("+%d/s · %d queued", math.floor(Load.rate), Load.queue), C.warn)
 	else
 		statLbls.load.set("settled", C.good)
 	end
@@ -42,7 +51,7 @@ local function start()
 		if ok then
 			State.phase, State.phaseFrac = "done", 1
 			phaseLbl.Text = "Done"
-			subLbl.Text = State.out
+			subLbl.Text = State.out:match("[^/]+$") or State.out
 			pctLbl.TextColor3 = C.good
 			barFill.BackgroundColor3 = C.good
 			note(#res > 0 and res[1] or "saved to workspace/" .. State.out, #res > 0 and C.warn or C.good)
