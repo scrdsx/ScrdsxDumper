@@ -44,7 +44,13 @@ local function vehicleRoots()
 		insert(f.children, v.model)
 	end
 	local folder = { fake = true, class = "Folder", name = "Vehicles", children = order }
-	return { { fake = true, class = "Workspace", name = "Workspace", children = { folder } } }
+	local kids = { folder }
+	if CFG.VehicleLayout then
+		-- props are filled in by the writer once Veh.layout has placed the cars (roots are gathered before that)
+		State.plateNode = { fake = true, class = "Part", name = "Baseplate", children = {} }
+		insert(kids, 1, State.plateNode)
+	end
+	return { { fake = true, class = "Workspace", name = "Workspace", children = kids } }
 end
 
 local function gatherRoots()
@@ -96,6 +102,7 @@ end
 local function runDump(mode)
 	local vehicles = mode == "vehicles"
 	State.mode, State.phases, State.vehicles = vehicles and "vehicles" or "full", vehicles and VPHASES or PHASES, nil
+	State.plateNode = nil
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
 	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
@@ -347,22 +354,21 @@ local function runDump(mode)
 	if CFG.SaveRbxlx or vehicles then
 		setPhase(vehicles and "vwrite" or "rbxlx", "downloading API dump")
 		local ok, err = Ser.loadApi()
-		-- vehicles mode: every part's CFrame is read in ONE frame up front. The writer yields between parts, so reading
-		-- live would take the body from one frame and the wheels a few frames later: a car driving at 30 studs/s comes
-		-- out torn apart (wheels off the axles, panels shifted). Velocities are written as zero so it doesn't fly off.
+		-- vehicles mode: every part's CFrame is read in ONE frame up front (see Veh.snapshot), velocities are written as
+		-- zero, and with VehicleLayout the cars are moved onto a baseplate in a grid (see Veh.layout)
 		local cfSnap
 		if vehicles then
-			cfSnap = {}
-			for _, v in ipairs(State.vehicles) do
-				local okd, desc = pcall(v.model.GetDescendants, v.model)
-				if okd then
-					for _, d in ipairs(desc) do
-						if d:IsA("BasePart") then
-							local okc, cf = pcall(idx, d, "CFrame")
-							if okc then cfSnap[d] = cf end
-						end
-					end
+			cfSnap = Veh.snapshot(State.vehicles)
+			if CFG.VehicleLayout then
+				local plateCf, plateSize = Veh.layout(State.vehicles, cfSnap)
+				if State.plateNode then
+					State.plateNode.props = {
+						{ { name = "CFrame", type = "CoordinateFrame" }, plateCf }, { { name = "size", type = "Vector3" }, plateSize },
+						{ { name = "Anchored", type = "bool" }, true }, { { name = "Locked", type = "bool" }, true },
+						{ { name = "Color3uint8", type = "Color3uint8" }, Color3.fromRGB(91, 93, 105) },
+						{ { name = "Material", cat = "Enum" }, Enum.Material.Concrete } }
 				end
+				insert(notes, "vehicles moved out of their in-game spots onto a baseplate grid (VehicleLayout = false keeps them where they were)")
 			end
 		end
 		if not ok then
@@ -372,6 +378,12 @@ local function runDump(mode)
 			local f = FS.stream(out .. (vehicles and "/vehicles.rbxlx" or "/place.rbxlx"))
 			f.w(HEAD_XML)
 			local fakeRef = 0
+			-- extra props a fake node carries (the vehicles baseplate): { { name, type/cat }, value } pairs
+			local function fakeProps(node)
+				local t = {}
+				for _, pv in ipairs(node.props or {}) do t[#t + 1] = Ser.encode(pv[1], pv[2], refs) or "" end
+				return concat(t)
+			end
 			local writeTotal = vehicles and State.instTotal * 2 or State.instTotal -- vehicles are written twice
 			local function writeNode(node, parentCls)
 				step()
@@ -382,7 +394,7 @@ local function runDump(mode)
 				if type(node) == "table" then
 					fakeRef += 1
 					f.w('<Item class="' .. node.class .. '" referent="RBXF' .. fakeRef .. '"><Properties>'
-						.. tag("string", "Name", esc(node.name)) .. "</Properties>\n")
+						.. tag("string", "Name", esc(node.name)) .. fakeProps(node) .. "</Properties>\n")
 				else
 					local cls = node.ClassName
 					if CFG.SkipClasses[cls] or node == gui then return end

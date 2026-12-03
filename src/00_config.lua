@@ -55,6 +55,8 @@ local CFG = {
 	VehicleMaxSeats = 2, -- a Model holding more driver seats than this is a container of cars, not one car
 	VehicleDedupe = false, -- true: keep one copy per (name, descendant count), e.g. 30 identical police cars -> 1
 	VehicleScripts = true, -- decompile the scripts inside the vehicles
+	VehicleLayout = true, -- move the cars onto a baseplate in a grid (upright, wheels on the plate); false = in-game spots
+	VehicleGap = 10, -- studs between cars in that grid
 	ApiDumpUrl = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json",
 }
 for k, v in pairs(USER_CFG) do CFG[k] = v end

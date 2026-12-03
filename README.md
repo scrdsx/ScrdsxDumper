@@ -49,6 +49,7 @@ getgenv().ScrdsxDumper = {
 	DecompileWorkers = 6, DecompileTimeout = 12, WriteClones = false,
 	SettleSeconds = 3, SettleRate = 20, MaxWait = 90, IncludeNil = true, CaptureRemotes = true,
 	VehiclesOnly = false, VehicleMaxSeats = 2, VehicleDedupe = false, VehicleScripts = true,
+	VehicleLayout = true, VehicleGap = 10, -- cars go upright into a grid on a baseplate at the origin (false = in-game spots)
 	VehicleSearch = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Lighting" },
 	SpyIgnore = { MouseUpdate = true }, ApiDumpJson = nil, -- paste API-Dump.json here if HttpGet is blocked
 }

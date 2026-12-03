@@ -118,3 +118,89 @@ function Veh.owner(v)
 	end
 	return nil
 end
+
+-- every BasePart's CFrame (+ what layout needs) read in ONE frame, no yields: the writer yields between parts, so live
+-- reads would take the body from one frame and the wheels a few frames later and a moving car comes out torn apart
+function Veh.snapshot(list)
+	local cfSnap = {}
+	for _, v in ipairs(list) do
+		v.snap = {}
+		local okd, desc = pcall(v.model.GetDescendants, v.model)
+		if okd then
+			for _, d in ipairs(desc) do
+				if d:IsA("BasePart") then
+					local okc, cf = pcall(idx, d, "CFrame")
+					if okc and typeof(cf) == "CFrame" then
+						cfSnap[d] = cf
+						local oks, size = pcall(idx, d, "Size")
+						local okt, tr = pcall(idx, d, "Transparency")
+						local okk, cc = pcall(idx, d, "CanCollide")
+						insert(v.snap, { part = d, size = oks and size or Vector3.one,
+							shown = (okt and tr < 1) or (okk and cc == true) })
+					end
+				end
+			end
+		end
+	end
+	return cfSnap
+end
+
+-- the cars are spread over the whole map at their in-game spots; without the map they hang in the sky kilometres
+-- apart and drop into the void on Play. Layout rewrites cfSnap: each car upright (levelled by its PrimaryPart or
+-- driver seat), facing -Z, in a grid on a baseplate at the origin with its lowest visible/colliding part on the plate.
+-- Returns the baseplate CFrame + size.
+function Veh.layout(list, cfSnap)
+	local boxes, cellX = {}, 0
+	for i, v in ipairs(list) do
+		local okp, pp = pcall(idx, v.model, "PrimaryPart")
+		local refPart = (okp and pp and cfSnap[pp]) and pp or v.seat
+		local ref = cfSnap[refPart]
+		if not ref then
+			local okv, piv = pcall(v.model.GetPivot, v.model)
+			ref = okv and piv or CFrame.new()
+		end
+		ref = ref.Rotation + ref.Position
+		local inv = ref:Inverse()
+		local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+		for _, s in ipairs(v.snap or {}) do
+			local rel = inv * cfSnap[s.part]
+			cfSnap[s.part] = rel
+			if s.shown then
+				-- axis-aligned half extents of the rotated box in car space
+				local h = s.size / 2
+				local r = rel.Rotation
+				local e = Vector3.new(
+					math.abs(r.XVector.X) * h.X + math.abs(r.YVector.X) * h.Y + math.abs(r.ZVector.X) * h.Z,
+					math.abs(r.XVector.Y) * h.X + math.abs(r.YVector.Y) * h.Y + math.abs(r.ZVector.Y) * h.Z,
+					math.abs(r.XVector.Z) * h.X + math.abs(r.YVector.Z) * h.Y + math.abs(r.ZVector.Z) * h.Z)
+				lo, hi = lo:Min(rel.Position - e), hi:Max(rel.Position + e)
+			end
+		end
+		if lo.X == math.huge then lo, hi = -Vector3.one, Vector3.one end
+		-- junk bounds (a part parked far away) would make every cell huge: clamp the cell, not the car
+		local size = (hi - lo):Min(Vector3.one * 150)
+		cellX = math.max(cellX, size.X)
+		boxes[i] = { lo = lo, hi = hi, depth = size.Z }
+	end
+	cellX += CFG.VehicleGap
+	local cols = math.max(1, math.ceil(math.sqrt(#list)))
+	local x0 = -(cols - 1) * cellX / 2
+	-- every row is as deep as its longest vehicle, so one bus doesn't stretch all the rows
+	local rowZ, z = {}, 20 -- the first 20 studs stay free so a player spawning at the origin lands on the plate
+	for i = 1, #list, cols do
+		local depth = 0
+		for j = i, math.min(i + cols - 1, #list) do depth = math.max(depth, boxes[j].depth) end
+		rowZ[(i - 1) // cols] = z + depth / 2
+		z += depth + CFG.VehicleGap
+	end
+	for i, v in ipairs(list) do
+		local b = boxes[i]
+		local col, row = (i - 1) % cols, (i - 1) // cols
+		local center = (b.lo + b.hi) / 2
+		local place = CFrame.new(x0 + col * cellX - center.X, 0.05 - b.lo.Y, rowZ[row] - center.Z)
+		for _, s in ipairs(v.snap or {}) do cfSnap[s.part] = place * cfSnap[s.part] end
+		v.snap = nil
+	end
+	local w, d = cols * cellX + 40, z + 20
+	return CFrame.new(0, -1, d / 2 - 20), Vector3.new(w, 2, d)
+end

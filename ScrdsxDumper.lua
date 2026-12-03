@@ -55,6 +55,8 @@ local CFG = {
 	VehicleMaxSeats = 2, -- a Model holding more driver seats than this is a container of cars, not one car
 	VehicleDedupe = false, -- true: keep one copy per (name, descendant count), e.g. 30 identical police cars -> 1
 	VehicleScripts = true, -- decompile the scripts inside the vehicles
+	VehicleLayout = true, -- move the cars onto a baseplate in a grid (upright, wheels on the plate); false = in-game spots
+	VehicleGap = 10, -- studs between cars in that grid
 	ApiDumpUrl = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json",
 }
 for k, v in pairs(USER_CFG) do CFG[k] = v end
@@ -1518,6 +1520,92 @@ function Veh.owner(v)
 	end
 	return nil
 end
+
+-- every BasePart's CFrame (+ what layout needs) read in ONE frame, no yields: the writer yields between parts, so live
+-- reads would take the body from one frame and the wheels a few frames later and a moving car comes out torn apart
+function Veh.snapshot(list)
+	local cfSnap = {}
+	for _, v in ipairs(list) do
+		v.snap = {}
+		local okd, desc = pcall(v.model.GetDescendants, v.model)
+		if okd then
+			for _, d in ipairs(desc) do
+				if d:IsA("BasePart") then
+					local okc, cf = pcall(idx, d, "CFrame")
+					if okc and typeof(cf) == "CFrame" then
+						cfSnap[d] = cf
+						local oks, size = pcall(idx, d, "Size")
+						local okt, tr = pcall(idx, d, "Transparency")
+						local okk, cc = pcall(idx, d, "CanCollide")
+						insert(v.snap, { part = d, size = oks and size or Vector3.one,
+							shown = (okt and tr < 1) or (okk and cc == true) })
+					end
+				end
+			end
+		end
+	end
+	return cfSnap
+end
+
+-- the cars are spread over the whole map at their in-game spots; without the map they hang in the sky kilometres
+-- apart and drop into the void on Play. Layout rewrites cfSnap: each car upright (levelled by its PrimaryPart or
+-- driver seat), facing -Z, in a grid on a baseplate at the origin with its lowest visible/colliding part on the plate.
+-- Returns the baseplate CFrame + size.
+function Veh.layout(list, cfSnap)
+	local boxes, cellX = {}, 0
+	for i, v in ipairs(list) do
+		local okp, pp = pcall(idx, v.model, "PrimaryPart")
+		local refPart = (okp and pp and cfSnap[pp]) and pp or v.seat
+		local ref = cfSnap[refPart]
+		if not ref then
+			local okv, piv = pcall(v.model.GetPivot, v.model)
+			ref = okv and piv or CFrame.new()
+		end
+		ref = ref.Rotation + ref.Position
+		local inv = ref:Inverse()
+		local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+		for _, s in ipairs(v.snap or {}) do
+			local rel = inv * cfSnap[s.part]
+			cfSnap[s.part] = rel
+			if s.shown then
+				-- axis-aligned half extents of the rotated box in car space
+				local h = s.size / 2
+				local r = rel.Rotation
+				local e = Vector3.new(
+					math.abs(r.XVector.X) * h.X + math.abs(r.YVector.X) * h.Y + math.abs(r.ZVector.X) * h.Z,
+					math.abs(r.XVector.Y) * h.X + math.abs(r.YVector.Y) * h.Y + math.abs(r.ZVector.Y) * h.Z,
+					math.abs(r.XVector.Z) * h.X + math.abs(r.YVector.Z) * h.Y + math.abs(r.ZVector.Z) * h.Z)
+				lo, hi = lo:Min(rel.Position - e), hi:Max(rel.Position + e)
+			end
+		end
+		if lo.X == math.huge then lo, hi = -Vector3.one, Vector3.one end
+		-- junk bounds (a part parked far away) would make every cell huge: clamp the cell, not the car
+		local size = (hi - lo):Min(Vector3.one * 150)
+		cellX = math.max(cellX, size.X)
+		boxes[i] = { lo = lo, hi = hi, depth = size.Z }
+	end
+	cellX += CFG.VehicleGap
+	local cols = math.max(1, math.ceil(math.sqrt(#list)))
+	local x0 = -(cols - 1) * cellX / 2
+	-- every row is as deep as its longest vehicle, so one bus doesn't stretch all the rows
+	local rowZ, z = {}, 20 -- the first 20 studs stay free so a player spawning at the origin lands on the plate
+	for i = 1, #list, cols do
+		local depth = 0
+		for j = i, math.min(i + cols - 1, #list) do depth = math.max(depth, boxes[j].depth) end
+		rowZ[(i - 1) // cols] = z + depth / 2
+		z += depth + CFG.VehicleGap
+	end
+	for i, v in ipairs(list) do
+		local b = boxes[i]
+		local col, row = (i - 1) % cols, (i - 1) // cols
+		local center = (b.lo + b.hi) / 2
+		local place = CFrame.new(x0 + col * cellX - center.X, 0.05 - b.lo.Y, rowZ[row] - center.Z)
+		for _, s in ipairs(v.snap or {}) do cfSnap[s.part] = place * cfSnap[s.part] end
+		v.snap = nil
+	end
+	local w, d = cols * cellX + 40, z + 20
+	return CFrame.new(0, -1, d / 2 - 20), Vector3.new(w, 2, d)
+end
 local function setPhase(key, sub)
 	State.phase, State.phaseFrac = key, 0
 	for _, p in ipairs(State.phases) do if p[1] == key then phaseLbl.Text = p[2] end end
@@ -1564,7 +1652,13 @@ local function vehicleRoots()
 		insert(f.children, v.model)
 	end
 	local folder = { fake = true, class = "Folder", name = "Vehicles", children = order }
-	return { { fake = true, class = "Workspace", name = "Workspace", children = { folder } } }
+	local kids = { folder }
+	if CFG.VehicleLayout then
+		-- props are filled in by the writer once Veh.layout has placed the cars (roots are gathered before that)
+		State.plateNode = { fake = true, class = "Part", name = "Baseplate", children = {} }
+		insert(kids, 1, State.plateNode)
+	end
+	return { { fake = true, class = "Workspace", name = "Workspace", children = kids } }
 end
 
 local function gatherRoots()
@@ -1616,6 +1710,7 @@ end
 local function runDump(mode)
 	local vehicles = mode == "vehicles"
 	State.mode, State.phases, State.vehicles = vehicles and "vehicles" or "full", vehicles and VPHASES or PHASES, nil
+	State.plateNode = nil
 	State.running, State.cancel, State.t0, State.t1 = true, false, os.clock(), nil
 	Load.snapshotAt, Load.sinceSnapshot = nil, nil
 	Dec.exec, Dec.lifted, Dec.failed, Dec.cached = 0, 0, 0, 0
@@ -1867,22 +1962,21 @@ local function runDump(mode)
 	if CFG.SaveRbxlx or vehicles then
 		setPhase(vehicles and "vwrite" or "rbxlx", "downloading API dump")
 		local ok, err = Ser.loadApi()
-		-- vehicles mode: every part's CFrame is read in ONE frame up front. The writer yields between parts, so reading
-		-- live would take the body from one frame and the wheels a few frames later: a car driving at 30 studs/s comes
-		-- out torn apart (wheels off the axles, panels shifted). Velocities are written as zero so it doesn't fly off.
+		-- vehicles mode: every part's CFrame is read in ONE frame up front (see Veh.snapshot), velocities are written as
+		-- zero, and with VehicleLayout the cars are moved onto a baseplate in a grid (see Veh.layout)
 		local cfSnap
 		if vehicles then
-			cfSnap = {}
-			for _, v in ipairs(State.vehicles) do
-				local okd, desc = pcall(v.model.GetDescendants, v.model)
-				if okd then
-					for _, d in ipairs(desc) do
-						if d:IsA("BasePart") then
-							local okc, cf = pcall(idx, d, "CFrame")
-							if okc then cfSnap[d] = cf end
-						end
-					end
+			cfSnap = Veh.snapshot(State.vehicles)
+			if CFG.VehicleLayout then
+				local plateCf, plateSize = Veh.layout(State.vehicles, cfSnap)
+				if State.plateNode then
+					State.plateNode.props = {
+						{ { name = "CFrame", type = "CoordinateFrame" }, plateCf }, { { name = "size", type = "Vector3" }, plateSize },
+						{ { name = "Anchored", type = "bool" }, true }, { { name = "Locked", type = "bool" }, true },
+						{ { name = "Color3uint8", type = "Color3uint8" }, Color3.fromRGB(91, 93, 105) },
+						{ { name = "Material", cat = "Enum" }, Enum.Material.Concrete } }
 				end
+				insert(notes, "vehicles moved out of their in-game spots onto a baseplate grid (VehicleLayout = false keeps them where they were)")
 			end
 		end
 		if not ok then
@@ -1892,6 +1986,12 @@ local function runDump(mode)
 			local f = FS.stream(out .. (vehicles and "/vehicles.rbxlx" or "/place.rbxlx"))
 			f.w(HEAD_XML)
 			local fakeRef = 0
+			-- extra props a fake node carries (the vehicles baseplate): { { name, type/cat }, value } pairs
+			local function fakeProps(node)
+				local t = {}
+				for _, pv in ipairs(node.props or {}) do t[#t + 1] = Ser.encode(pv[1], pv[2], refs) or "" end
+				return concat(t)
+			end
 			local writeTotal = vehicles and State.instTotal * 2 or State.instTotal -- vehicles are written twice
 			local function writeNode(node, parentCls)
 				step()
@@ -1902,7 +2002,7 @@ local function runDump(mode)
 				if type(node) == "table" then
 					fakeRef += 1
 					f.w('<Item class="' .. node.class .. '" referent="RBXF' .. fakeRef .. '"><Properties>'
-						.. tag("string", "Name", esc(node.name)) .. "</Properties>\n")
+						.. tag("string", "Name", esc(node.name)) .. fakeProps(node) .. "</Properties>\n")
 				else
 					local cls = node.ClassName
 					if CFG.SkipClasses[cls] or node == gui then return end
